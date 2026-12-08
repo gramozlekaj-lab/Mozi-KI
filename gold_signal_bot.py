@@ -1,28 +1,25 @@
 """
-Mozi KI – Gold A+ Signalbot (ICT / SMC) für Telegram
-====================================================
+Mozi KI – Gold Signalbot (ICT / SMC) für Telegram
+=================================================
 
-Ein Signal wird NUR gesendet, wenn ALLE Bedingungen erfüllt sind (A+ Setup):
+Pflicht für jedes Signal:
+  • Killzone       – London (02–05 NY = 08–11 CH), New York AM (07–11 NY = 13–17 CH)
+                     oder New York PM (13:30–16 NY = 19:30–22 CH)
+  • Liquidity Sweep – Docht durch Liquidität, Schluss wieder zurück (≤ 2 Kerzen)
+  • MSS + Displacement – Bruch des letzten M5-Swings vor dem Sweep mit Impulskerze
+  • FVG            – unberührte Fair Value Gap im Impuls (Entry = Mitte)
+  • Draw on Liquidity – nächste offene Gegenseiten-Liquidität, R:R ≥ 1:2
 
-  1. Killzone      – MSS-Kerze schliesst in der London- (02–05 NY = 08–11 CH)
-                     oder New-York-AM-Killzone (07–10 NY = 13–16 CH)
-  2. H4-Bias       – H4-Marktstruktur in Trade-Richtung (letzter Break of Structure)
-  3. Liquidity Sweep – erster Sweep von PDL/PDH, Asia-Tief/-Hoch oder London-Tief/-Hoch
-                     (Docht durch das Level, Schluss wieder zurück innerhalb von 2 Kerzen)
-  4. MSS + Displacement – Schluss über/unter dem letzten M5-Swing vor dem Sweep,
-                     mit mindestens einer starken Impulskerze (Körper ≥ 1.2× ATR)
-  5. FVG im Discount/Premium – unberührte Fair Value Gap im Impuls,
-                     unterhalb (Long) bzw. oberhalb (Short) von 50 % des Impulses
-  6. Draw on Liquidity – nächste unberührte Gegenseiten-Liquidität (PDH/PDL,
-                     Asia/London-Level, H1-Swings) als Ziel
-  7. Chance-Risiko ≥ 1:3 (Entry = Mitte der FVG, Stop hinter dem Sweep)
+Qualitätspunkte (je 1 Punkt):
+  1. H4-Bias in Trade-Richtung
+  2. HTF-Liquidität gesweept (PDH/PDL, Asia, London, H1-Swing) statt nur M5-Swing
+  3. Starkes Displacement (Körper ≥ 1.2× ATR)
+  4. FVG im Discount (Long) bzw. Premium (Short)
+  → 4 Punkte = A+, 3 = A, 2 = B.  Gesendet wird ab MIN_SCORE.
 
 Pro Richtung, Killzone und Tag maximal ein Signal.
 
-Modi (Umgebungsvariable MODE):
-  live      – stündlich/viertelstündlich: neue A+ Setups senden (Standard)
-  test      – Statusmeldung + Backtest der letzten ~59 Tage an Telegram senden
-
+Modi (MODE): live (Standard) · test (Status + Backtest + Diagnose an Telegram)
 Benötigt: TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
 """
 
@@ -44,15 +41,18 @@ STATE_FILE = "state.json"
 
 NY = "America/New_York"
 CH = "Europe/Zurich"
-KILLZONES = {"London": (2, 5), "New York AM": (7, 10)}  # NY-Zeit, [Start, Ende)
+KILLZONES = {"London": (2, 5), "New York AM": (7, 11), "New York PM": (13.5, 16)}  # NY-Zeit
 
 SWEEP_LOOKBACK = 36     # max. M5-Kerzen zwischen Sweep und MSS (3 h)
 FRACTAL = 2             # Swing = Hoch/Tief mit je 2 tieferen/höheren Kerzen links und rechts
-DISP_BODY_ATR = 1.2     # Displacement: Kerzenkörper ≥ 1.2× ATR(14, M5)
+DISP_MIN_ATR = 0.8      # Pflicht-Displacement: Kerzenkörper ≥ 0.8× ATR(14, M5)
+DISP_BODY_ATR = 1.2     # starkes Displacement (Qualitätspunkt): ≥ 1.2× ATR
 DISP_BODY_RATIO = 0.6   # ... und Körper ≥ 60 % der Kerzenrange
 FVG_MIN_ATR = 0.3       # FVG mindestens 0.3× ATR gross
 SL_BUFFER_ATR = 0.25    # Stop 0.25× ATR hinter dem Sweep-Docht
-MIN_RR = 3.0            # Mindest-Chance-Risiko
+MIN_RR = 2.0            # Mindest-Chance-Risiko
+MIN_SCORE = 2           # gesendet ab: 4 = nur A+, 3 = A und A+, 2 = B, A und A+
+H1_LIQ_DAYS = 5         # H1-Swing-Hochs/-Tiefs der letzten 5 Tage zählen als Liquidität
 LIVE_MAX_AGE = timedelta(minutes=45)
 ENTRY_WAIT = 48         # Backtest: max. 4 h warten bis Entry
 TRADE_MAX = 288         # Backtest: max. 24 h im Trade
@@ -179,8 +179,8 @@ class Market:
             o, h, l, c = self.o, self.h, self.l, self.c
         else:
             o, h, l, c = -self.o, -self.l, -self.h, -self.c
-        sh, _ = swings(h, l)
-        return {"sign": sign, "o": o, "h": h, "l": l, "c": c, "sh": sh}
+        sh, sl = swings(h, l)
+        return {"sign": sign, "o": o, "h": h, "l": l, "c": c, "sh": sh, "sl": sl}
 
     def levels(self, d, sign):
         """Sell-side (Sweep-Kandidaten) und Buy-side (Ziele) im Seitenraum."""
@@ -209,7 +209,7 @@ def killzone(hour: float):
     return None
 
 
-# ---------------------------------------------------------------- A+ Setup erkennen
+# ---------------------------------------------------------------- Setup erkennen & bewerten
 FUNNEL: dict[str, set] = {}   # Diagnose: welche Killzone-Sessions erreichen welche Stufe
 
 
@@ -217,17 +217,23 @@ def _stage(name, key):
     FUNNEL.setdefault(name, set()).add(key)
 
 
-def detect(mk: Market, sd: dict, i: int):
-    sign = sd["sign"]
-    o, h, l, c, sh = sd["o"], sd["h"], sd["l"], sd["c"], sd["sh"]
+GRADES = {4: "A+", 3: "A", 2: "B", 1: "C", 0: "C"}
 
-    kz = killzone(mk.hour[i])                       # 1. Killzone
-    if kz is None or mk.bias[i] != sign:            # 2. H4-Bias
+
+def detect(mk: Market, sd: dict, i: int):
+    """Pflicht: Killzone, Sweep, MSS, Displacement, FVG, Ziel mit R:R ≥ MIN_RR.
+    Qualitätspunkte (je 1): H4-Bias, HTF-Liquidität gesweept, starkes Displacement,
+    FVG im Discount/Premium.  4 = A+, 3 = A, 2 = B."""
+    sign = sd["sign"]
+    o, h, l, c, sh, slw = sd["o"], sd["h"], sd["l"], sd["c"], sd["sh"], sd["sl"]
+
+    kz = killzone(mk.hour[i])
+    if kz is None:
         return None
     a = mk.atr[i]
     d = mk.td[i]
     key = (d, kz, sign)
-    _stage("1_bias", key)
+    _stage("1_kz", key)
     info = mk.day[d]
     start = max(i - SWEEP_LOOKBACK, info["start"])
     if i - start < 4:
@@ -236,22 +242,40 @@ def detect(mk: Market, sd: dict, i: int):
     s = start + int(np.argmin(l[start:i]))          # Extrem des Moves = Sweep-Kandidat
     if l[s] > l[s:i + 1].min():
         return None
-    sweep_levels, targets = mk.levels(d, sign)
 
-    swept = None                                    # 3. Liquidity Sweep (erster Kontakt)
+    def rejected(lvl):
+        return c[s] > lvl or (s + 1 <= i and c[s + 1] > lvl)
+
+    # HTF-Liquidität: PDL/PDH, Asia, London, H1-Swings der letzten Tage
+    sweep_levels, targets = mk.levels(d, sign)
+    s_close = mk.m5_close_utc[s]
+    h1_pool = mk.h1_lows if sign == 1 else mk.h1_highs
+    h1_name = "H1-Swing-Tief" if sign == 1 else "H1-Swing-Hoch"
+    for lvl, conf in h1_pool:
+        if conf >= s_close or conf < s_close - np.timedelta64(H1_LIQ_DAYS, "D") \
+                or conf < mk.m5_close_utc[0]:
+            continue
+        sweep_levels.append((h1_name, lvl * sign, int(np.searchsorted(mk.m5_close_utc, conf))))
+
+    swept, htf = None, False
     for name, lvl, vfrom in sweep_levels:
         if vfrom > s or l[s] >= lvl:
             continue
         if vfrom < s and l[vfrom:s].min() < lvl:    # Level war schon vorher genommen
             continue
-        if c[s] > lvl or (s + 1 <= i and c[s + 1] > lvl):
-            swept = (name, lvl)
+        if rejected(lvl):
+            swept, htf = (name, lvl), True
             break
+    if not swept:                                    # interne Liquidität: letztes M5-Swing-Tief
+        for j in range(s - FRACTAL - 1, start - 1, -1):
+            if slw[j] and l[s] < l[j] and (j + 1 >= s or l[j + 1:s].min() >= l[j]) and rejected(l[j]):
+                swept = ("M5-Swing-" + ("Tief" if sign == 1 else "Hoch"), l[j])
+                break
     if not swept:
         return None
     _stage("2_sweep", key)
 
-    js = np.flatnonzero(sh[max(0, s - SWEEP_LOOKBACK):s])  # 4. MSS: letzter Swing vor dem Sweep
+    js = np.flatnonzero(sh[max(0, s - SWEEP_LOOKBACK):s])  # MSS: letzter Swing vor dem Sweep
     if not len(js):
         return None
     j = max(0, s - SWEEP_LOOKBACK) + js[-1]
@@ -259,18 +283,20 @@ def detect(mk: Market, sd: dict, i: int):
     if not len(broke) or i - (s + broke[0]) > 2:    # MSS auf dieser oder den 2 Kerzen davor
         return None
     _stage("3_mss", key)
+
     body = c[s + 1:i + 1] - o[s + 1:i + 1]
     rng = np.maximum(h[s + 1:i + 1] - l[s + 1:i + 1], 1e-9)
-    if not np.any((body >= DISP_BODY_ATR * a) & (body / rng >= DISP_BODY_RATIO)):
+    if not np.any((body >= DISP_MIN_ATR * a) & (body / rng >= 0.5)):
         return None
+    strong = bool(np.any((body >= DISP_BODY_ATR * a) & (body / rng >= DISP_BODY_RATIO)))
     _stage("4_disp", key)
 
     leg_high = h[s:i + 1].max()
     eq = (l[s] + leg_high) / 2
-    best = None                                      # 5. FVG im Discount, unberührt
+    best = None                                      # FVG im Impuls, unberührt
     for k in range(s + 2, i + 1):
         bottom, top = h[k - 2], l[k]
-        if top - bottom < FVG_MIN_ATR * a or bottom >= eq:
+        if top - bottom < FVG_MIN_ATR * a:
             continue
         if k < i and l[k + 1:i + 1].min() <= top:
             continue
@@ -280,13 +306,14 @@ def detect(mk: Market, sd: dict, i: int):
         return None
     _stage("5_fvg", key)
     bottom, top = best
+    discount = bottom < eq
     entry = (bottom + top) / 2
     sl = l[s] - SL_BUFFER_ATR * a
     risk = entry - sl
     if risk <= 0:
         return None
 
-    cands = []                                       # 6. Draw on Liquidity
+    cands = []                                       # Draw on Liquidity
     for name, lvl, vfrom in targets:
         if vfrom <= i and lvl > leg_high and h[vfrom:i + 1].max() < lvl:
             cands.append((lvl, name))
@@ -304,34 +331,49 @@ def detect(mk: Market, sd: dict, i: int):
     _stage("6_target", key)
     tp, tp_name = min(cands, key=lambda x: (round(x[0], 1), x[1] == "H1-Swing"))
     rr = (tp - entry) / risk
-    if rr >= 2:
-        _stage("7_rr2", key)
-    if rr < MIN_RR:                                  # 7. Chance-Risiko
+    if rr < MIN_RR:
         return None
+    _stage("7_rr", key)
+
+    factors = {"bias": bool(mk.bias[i] == sign), "htf": htf, "disp": strong, "discount": bool(discount)}
+    score = sum(factors.values())
+    _stage("grade_" + GRADES[score], key)
 
     return {
         "id": f"{'L' if sign == 1 else 'S'}-{d}-{kz}",
         "sign": sign, "i": i, "s": s, "kz": kz,
+        "score": score, "grade": GRADES[score], "factors": factors,
         "sweep_name": swept[0], "sweep_lvl": swept[1] * sign, "sweep_wick": l[s] * sign,
         "mss": h[j] * sign,
         "zone": sorted([bottom * sign, top * sign]),
         "entry": entry * sign, "sl": sl * sign, "tp": tp * sign, "tp_name": tp_name,
         "rr": rr,
-        # Werte im Seitenraum für den Backtest
         "_entry": entry, "_sl": sl, "_tp": tp,
     }
 
 
-def scan(mk: Market, indices) -> list[dict]:
+def detect_all(mk: Market, indices) -> list[dict]:
     sides = {1: mk.side(1), -1: mk.side(-1)}
-    found, seen = [], set()
+    out = []
     for i in indices:
         for sign in (1, -1):
             st = detect(mk, sides[sign], i)
-            if st and st["id"] not in seen:
-                seen.add(st["id"])
-                found.append(st)
+            if st:
+                out.append(st)
+    return out
+
+
+def first_per_id(setups: list[dict], min_score: int) -> list[dict]:
+    found, seen = [], set()
+    for st in setups:
+        if st["score"] >= min_score and st["id"] not in seen:
+            seen.add(st["id"])
+            found.append(st)
     return found
+
+
+def scan(mk: Market, indices, min_score: int = None) -> list[dict]:
+    return first_per_id(detect_all(mk, indices), MIN_SCORE if min_score is None else min_score)
 
 
 def simulate(mk: Market, st: dict) -> str:
@@ -359,20 +401,25 @@ def signal_text(mk: Market, st: dict) -> str:
     long = st["sign"] == 1
     t = (mk.idx[st["i"]] + timedelta(minutes=5)).tz_convert(CH)
     z0, z1 = st["zone"]
+    f = st["factors"]
+    ok = lambda b: "✅" if b else "➖"
     return "\n".join([
-        f"{'🟢' if long else '🔴'} <b>A+ {'LONG' if long else 'SHORT'} – Gold</b>",
-        f"⏰ {t:%d.%m. %H:%M} Uhr · {st['kz']}-Killzone",
+        f"{'🟢' if long else '🔴'} <b>{st['grade']} {'LONG' if long else 'SHORT'} – Gold</b> ({st['score']}/4)",
+        f"⏰ {t:%d.%m. %H:%M} Uhr · {st['kz']}",
         "",
-        f"✅ H4-Bias: {'bullish' if long else 'bearish'}",
-        f"✅ Sweep: {st['sweep_name']} {fmt(st['sweep_lvl'])} (Docht {fmt(st['sweep_wick'])})",
-        f"✅ MSS mit Displacement {'über' if long else 'unter'} {fmt(st['mss'])}",
-        f"✅ FVG im {'Discount' if long else 'Premium'}: {fmt(z0)} – {fmt(z1)}",
+        f"Sweep: {st['sweep_name']} {fmt(st['sweep_lvl'])} (Docht {fmt(st['sweep_wick'])})",
+        f"MSS {'über' if long else 'unter'} {fmt(st['mss'])} · FVG {fmt(z0)} – {fmt(z1)}",
+        "",
+        f"{ok(f['bias'])} H4-Bias {'bullish' if long else 'bearish'}",
+        f"{ok(f['htf'])} HTF-Liquidität gesweept",
+        f"{ok(f['disp'])} Starkes Displacement",
+        f"{ok(f['discount'])} FVG im {'Discount' if long else 'Premium'}",
         "",
         f"🎯 Entry (FVG-Mitte): <b>{fmt(st['entry'])}</b>",
         f"🛑 Stop: {fmt(st['sl'])}",
         f"💰 Ziel: {fmt(st['tp'])} ({st['tp_name']}) → R:R 1:{st['rr']:.1f}",
         "",
-        "<i>Kurs = COMEX-Future GC=F (liegt meist etwas über Spot/XAUUSD). "
+        "<i>Kurs = COMEX-Future GC=F (meist etwas über Spot/XAUUSD). "
         "Kein Anlagerat – Entry selbst prüfen.</i>",
     ])
 
@@ -428,38 +475,46 @@ def run_test() -> None:
     h1 = drop_running(download("1h", "180d"), 60, now)
     mk = Market(m5, h1)
     FUNNEL.clear()
-    setups = scan(mk, range(mk.n))
-    res = [simulate(mk, st) for st in setups]
+    raw = detect_all(mk, range(mk.n))
     f = {k: len(v) for k, v in FUNNEL.items()}
+    kz_days = {mk.td[i] for i in range(mk.n) if killzone(mk.hour[i])}
+    n_days = max(len(kz_days), 1)
+
+    def per_day(ms):
+        return len(first_per_id(raw, ms)) / n_days
+
+    setups = first_per_id(raw, MIN_SCORE)
+    res = [simulate(mk, st) for st in setups]
     win, loss = res.count("win"), res.count("loss")
     r_total = sum(st["rr"] for st, r in zip(setups, res) if r == "win") - loss
-    days = (mk.idx[-1] - mk.idx[0]).days
+    min_grade = GRADES[MIN_SCORE]
     lines = [
-        "✅ <b>Mozi KI läuft</b> – ICT/SMC A+ Modus",
+        "✅ <b>Mozi KI läuft</b> – ICT/SMC",
         f"Gold zuletzt: {fmt(mk.c[-1])} · H4-Bias: "
         f"{ {1: 'bullish', -1: 'bearish', 0: 'neutral'}[int(mk.bias[-1])] }",
+        f"Einstellung: sende ab <b>{min_grade}</b> · R:R ≥ 1:{MIN_RR:g}",
         "",
-        f"📊 <b>Backtest letzte {days} Tage</b>",
-        f"A+ Setups: {len(setups)}",
-        f"Entry erreicht: {win + loss + res.count('open')} · Gewinner: {win} · Verlierer: {loss}",
-        f"Entry nie erreicht: {res.count('missed')} · noch offen: {res.count('open') + res.count('pending')}",
-        f"Ergebnis: {r_total:+.1f} R" if win + loss else "Ergebnis: –",
+        f"📈 <b>Signale pro Handelstag</b> ({n_days} Tage)",
+        f"nur A+: {per_day(4):.1f} · ab A: {per_day(3):.1f} · ab B: {per_day(2):.1f} · alle: {per_day(0):.1f}",
+        "",
+        f"📊 <b>Backtest ab {min_grade}</b>",
+        f"Signale: {len(setups)} · Entry erreicht: {win + loss + res.count('open')}",
+        f"Gewinner: {win} · Verlierer: {loss} · Entry nie erreicht: {res.count('missed')}",
+        (f"Trefferquote: {win / (win + loss) * 100:.0f} % · Ergebnis: {r_total:+.1f} R"
+         if win + loss else "Ergebnis: –"),
         "",
         "🔎 <b>Filter-Diagnose</b> (Killzone-Sessions je Richtung)",
-        f"mit passendem H4-Bias: {f.get('1_bias', 0)}",
-        f"→ Liquidity Sweep: {f.get('2_sweep', 0)}",
-        f"→ MSS: {f.get('3_mss', 0)}",
-        f"→ Displacement: {f.get('4_disp', 0)}",
-        f"→ FVG im Discount/Premium: {f.get('5_fvg', 0)}",
-        f"→ Ziel vorhanden: {f.get('6_target', 0)}",
-        f"→ R:R ≥ 2: {f.get('7_rr2', 0)} · R:R ≥ {MIN_RR:g}: {len(setups)}",
+        f"Killzones: {f.get('1_kz', 0)} → Sweep: {f.get('2_sweep', 0)} → MSS: {f.get('3_mss', 0)}",
+        f"→ Displacement: {f.get('4_disp', 0)} → FVG: {f.get('5_fvg', 0)} → Ziel: {f.get('6_target', 0)}",
+        f"→ R:R ≥ {MIN_RR:g}: {f.get('7_rr', 0)}  (A+: {f.get('grade_A+', 0)} · A: {f.get('grade_A', 0)}"
+        f" · B: {f.get('grade_B', 0)} · C: {f.get('grade_C', 0)})",
     ]
     if setups:
-        lines += ["", "Letzte Setups:"]
+        lines += ["", "Letzte Signale:"]
         for st, r in list(zip(setups, res))[-5:]:
             t = (mk.idx[st["i"]] + timedelta(minutes=5)).tz_convert(CH)
             icon = {"win": "✅", "loss": "❌", "missed": "⏭", "open": "⏳", "pending": "⏳"}[r]
-            lines.append(f"{icon} {t:%d.%m. %H:%M} {'Long' if st['sign'] == 1 else 'Short'} "
+            lines.append(f"{icon} {t:%d.%m. %H:%M} {st['grade']} {'Long' if st['sign'] == 1 else 'Short'} "
                          f"@ {fmt(st['entry'])} (R:R 1:{st['rr']:.1f})")
     lines += ["", "<i>Backtest über wenige Wochen ist kein Beweis für künftige Ergebnisse.</i>"]
     send("\n".join(lines))
