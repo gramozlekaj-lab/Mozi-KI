@@ -51,6 +51,8 @@ DISP_BODY_RATIO = 0.6   # ... und Körper ≥ 60 % der Kerzenrange
 FVG_MIN_ATR = 0.3       # FVG mindestens 0.3× ATR gross
 SL_BUFFER_ATR = 0.25    # Stop 0.25× ATR hinter dem Sweep-Docht
 MIN_RR = 2.0            # Mindest-Chance-Risiko
+ENTRY_MODE = "mitte"     # Entry: "mitte" = FVG-Mitte, "kante" = FVG-Kante, "markt" = sofort bei MSS
+TP_MODE = "liq"         # Ziel: "liq" = nächste Liquidität, "2R" = fix 2× Risiko
 MIN_SCORE = 2           # gesendet ab: 4 = nur A+, 3 = A und A+, 2 = B, A und A+
 H1_LIQ_DAYS = 5         # H1-Swing-Hochs/-Tiefs der letzten 5 Tage zählen als Liquidität
 LIVE_MAX_AGE = timedelta(minutes=45)
@@ -175,6 +177,12 @@ class Market:
     def side(self, sign: int) -> dict:
         """Long = Originaldaten, Short = gespiegelte Daten (Preise * -1).
         So läuft dieselbe Long-Logik für beide Richtungen."""
+        cache = self.__dict__.setdefault("_sides", {})
+        if sign not in cache:
+            cache[sign] = self._make_side(sign)
+        return cache[sign]
+
+    def _make_side(self, sign: int) -> dict:
         if sign == 1:
             o, h, l, c = self.o, self.h, self.l, self.c
         else:
@@ -348,7 +356,7 @@ def detect(mk: Market, sd: dict, i: int):
         "zone": sorted([bottom * sign, top * sign]),
         "entry": entry * sign, "sl": sl * sign, "tp": tp * sign, "tp_name": tp_name,
         "rr": rr,
-        "_entry": entry, "_sl": sl, "_tp": tp,
+        "_entry": entry, "_sl": sl, "_tp": tp, "_top": top, "_bottom": bottom, "_close": c[i],
     }
 
 
@@ -376,33 +384,57 @@ def scan(mk: Market, indices, min_score: int = None) -> list[dict]:
     return first_per_id(detect_all(mk, indices), MIN_SCORE if min_score is None else min_score)
 
 
-def simulate(mk: Market, st: dict) -> str:
+def plan(st: dict, entry_mode: str = None, tp_mode: str = None):
+    """Entry, Stop, Ziel im Seitenraum (Long-Logik) für die gewählte Variante."""
+    entry_mode = entry_mode or ENTRY_MODE
+    tp_mode = tp_mode or TP_MODE
+    e = {"mitte": st["_entry"], "kante": st["_top"], "markt": st["_close"]}[entry_mode]
+    sl = st["_sl"]
+    tp = st["_tp"] if tp_mode == "liq" else e + 2 * (e - sl)
+    return e, sl, tp
+
+
+def simulate(mk: Market, st: dict, entry_mode: str = None, tp_mode: str = None):
+    """Ergebnis ('win', 'loss', 'missed', 'open', 'pending') und bestes Zwischenhoch in R."""
     sd = mk.side(st["sign"])
     h, l = sd["h"], sd["l"]
-    e, sl, tp = st["_entry"], st["_sl"], st["_tp"]
+    e, sl, tp = plan(st, entry_mode, tp_mode)
+    risk = e - sl
+    if risk <= 0:
+        return "missed", 0.0
     i = st["i"]
-    for k in range(i + 1, min(mk.n, i + 1 + ENTRY_WAIT)):
-        if l[k] <= e:
-            if l[k] <= sl:
-                return "loss"
-            for m in range(k + 1, min(mk.n, k + 1 + TRADE_MAX)):
-                if l[m] <= sl:
-                    return "loss"
-                if h[m] >= tp:
-                    return "win"
-            return "open"
-        if h[k] >= tp:
-            return "missed"
-    return "missed" if i + ENTRY_WAIT < mk.n else "pending"
+    k = i if (entry_mode or ENTRY_MODE) == "markt" else None
+    if k is None:
+        for kk in range(i + 1, min(mk.n, i + 1 + ENTRY_WAIT)):
+            if l[kk] <= e:
+                k = kk
+                break
+            if h[kk] >= tp:
+                return "missed", 0.0
+        if k is None:
+            return ("missed" if i + ENTRY_WAIT < mk.n else "pending"), 0.0
+        if l[k] <= sl:
+            return "loss", 0.0
+    mfe = 0.0
+    for m in range(k + 1, min(mk.n, k + 1 + TRADE_MAX)):
+        if l[m] <= sl:
+            return "loss", mfe
+        if h[m] >= tp:
+            return "win", (tp - e) / risk
+        mfe = max(mfe, (h[m] - e) / risk)
+    return "open", mfe
 
 
 # ---------------------------------------------------------------- Nachrichten
+ENTRY_LABEL = {"mitte": "FVG-Mitte", "kante": "FVG-Kante", "markt": "sofort/Markt"}
+
 def signal_text(mk: Market, st: dict) -> str:
     long = st["sign"] == 1
     t = (mk.idx[st["i"]] + timedelta(minutes=5)).tz_convert(CH)
     z0, z1 = st["zone"]
     f = st["factors"]
     ok = lambda b: "✅" if b else "➖"
+    e, sl, tp = plan(st)
     return "\n".join([
         f"{'🟢' if long else '🔴'} <b>{st['grade']} {'LONG' if long else 'SHORT'} – Gold</b> ({st['score']}/4)",
         f"⏰ {t:%d.%m. %H:%M} Uhr · {st['kz']}",
@@ -415,9 +447,10 @@ def signal_text(mk: Market, st: dict) -> str:
         f"{ok(f['disp'])} Starkes Displacement",
         f"{ok(f['discount'])} FVG im {'Discount' if long else 'Premium'}",
         "",
-        f"🎯 Entry (FVG-Mitte): <b>{fmt(st['entry'])}</b>",
-        f"🛑 Stop: {fmt(st['sl'])}",
-        f"💰 Ziel: {fmt(st['tp'])} ({st['tp_name']}) → R:R 1:{st['rr']:.1f}",
+        f"🎯 Entry ({ENTRY_LABEL[ENTRY_MODE]}): <b>{fmt(e * st['sign'])}</b>",
+        f"🛑 Stop: {fmt(sl * st['sign'])}",
+        f"💰 Ziel: {fmt(tp * st['sign'])} ({st['tp_name'] if TP_MODE == 'liq' else 'fix 2R'})"
+        f" → R:R 1:{(tp - e) / (e - sl):.1f}",
         "",
         "<i>Kurs = COMEX-Future GC=F (meist etwas über Spot/XAUUSD). "
         "Kein Anlagerat – Entry selbst prüfen.</i>",
@@ -458,10 +491,13 @@ def run_live() -> None:
             continue
         # Nur senden, wenn Entry noch nicht erreicht und Ziel/Stop nicht getroffen
         sd = mk.side(st["sign"])
+        e, sl, tp = plan(st)
         after = slice(st["i"] + 1, mk.n)
-        if len(sd["l"][after]) and (sd["l"][after].min() <= st["_entry"]
-                                     or sd["h"][after].max() >= st["_tp"]):
-            continue
+        if len(sd["l"][after]):
+            if sd["h"][after].max() >= tp or sd["l"][after].min() <= sl:
+                continue
+            if ENTRY_MODE != "markt" and sd["l"][after].min() <= e:
+                continue
         send(signal_text(mk, st))
         state["sent"].append(st["id"])
         print("Signal gesendet:", st["id"])
@@ -484,9 +520,11 @@ def run_test() -> None:
         return len(first_per_id(raw, ms)) / n_days
 
     setups = first_per_id(raw, MIN_SCORE)
-    res = [simulate(mk, st) for st in setups]
+    sims = [simulate(mk, st) for st in setups]
+    res = [r for r, _ in sims]
+    losers_1r = sum(1 for r, m in sims if r == "loss" and m >= 1)
     win, loss = res.count("win"), res.count("loss")
-    r_total = sum(st["rr"] for st, r in zip(setups, res) if r == "win") - loss
+    r_total = sum(m for r, m in sims if r == "win") - loss
     min_grade = GRADES[MIN_SCORE]
     lines = [
         "✅ <b>Mozi KI läuft</b> – ICT/SMC",
@@ -502,6 +540,21 @@ def run_test() -> None:
         f"Gewinner: {win} · Verlierer: {loss} · Entry nie erreicht: {res.count('missed')}",
         (f"Trefferquote: {win / (win + loss) * 100:.0f} % · Ergebnis: {r_total:+.1f} R"
          if win + loss else "Ergebnis: –"),
+        f"Verlierer, die vorher ≥ +1R im Plus waren: {losers_1r} von {loss}",
+        "",
+        f"🧪 <b>Varianten-Vergleich</b> (alle Noten, {len(first_per_id(raw, 0))} Setups)",
+    ]
+    every = first_per_id(raw, 0)
+    for em in ("mitte", "kante", "markt"):
+        for tm in ("liq", "2R"):
+            rr_ = [simulate(mk, st, em, tm) for st in every]
+            w = sum(1 for r, _ in rr_ if r == "win")
+            lo = sum(1 for r, _ in rr_ if r == "loss")
+            tot = sum(m for r, m in rr_ if r == "win") - lo
+            mark = " ◀ aktiv" if (em, tm) == (ENTRY_MODE, TP_MODE) else ""
+            lines.append(f"{ENTRY_LABEL[em]} · Ziel {'Liq.' if tm == 'liq' else '2R'}: "
+                         f"{w}/{w + lo} Treffer · {tot:+.1f} R{mark}")
+    lines += [
         "",
         "🔎 <b>Filter-Diagnose</b> (Killzone-Sessions je Richtung)",
         f"Killzones: {f.get('1_kz', 0)} → Sweep: {f.get('2_sweep', 0)} → MSS: {f.get('3_mss', 0)}",
