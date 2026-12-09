@@ -166,6 +166,72 @@ def sig_zones(D):
     return out
 
 
+# ---------------------------------------------------------------- Price Action
+def _support(D, i, n=20):
+    """Unterstützung/Widerstand: Tief/Hoch der letzten n Kerzen (ohne aktuelle) bzw. Vortageslevel."""
+    sup = D.l[i - n:i].min()
+    res = D.h[i - n:i].max()
+    if not np.isnan(D.pdl[i]):
+        sup = sup if abs(D.l[i] - sup) < abs(D.l[i] - D.pdl[i]) else D.pdl[i]
+        res = res if abs(D.h[i] - res) < abs(D.h[i] - D.pdh[i]) else D.pdh[i]
+    return sup, res
+
+
+def sig_pinbar(D):
+    """Pin-Bar an Support/Resistance im Trend: langer Docht ≥ 2× Körper und ≥ 60 % der Range,
+    Docht testet das Level (±0.3 ATR), Schluss wieder auf der richtigen Seite."""
+    out = []
+    for i in range(200, D.n - 1):
+        rng = D.h[i] - D.l[i]
+        if rng < 0.5 * D.atr[i]:
+            continue
+        body = abs(D.c[i] - D.o[i])
+        lower = min(D.o[i], D.c[i]) - D.l[i]
+        upper = D.h[i] - max(D.o[i], D.c[i])
+        sup, res = _support(D, i)
+        if (D.c[i] > D.e200[i] and lower >= 2 * body and lower >= 0.6 * rng
+                and D.l[i] <= sup + 0.3 * D.atr[i] and D.c[i] > sup):
+            out.append((i, 1, D.c[i] - D.l[i] + 0.2 * D.atr[i]))
+        elif (D.c[i] < D.e200[i] and upper >= 2 * body and upper >= 0.6 * rng
+              and D.h[i] >= res - 0.3 * D.atr[i] and D.c[i] < res):
+            out.append((i, -1, D.h[i] - D.c[i] + 0.2 * D.atr[i]))
+    return out
+
+
+def sig_engulfing(D):
+    """Engulfing an Support/Resistance im Trend: Körper umschliesst den Gegenkörper der Vorkerze."""
+    out = []
+    for i in range(200, D.n - 1):
+        o1, c1, o2, c2 = D.o[i - 1], D.c[i - 1], D.o[i], D.c[i]
+        if abs(c2 - o2) < 0.5 * D.atr[i]:
+            continue
+        sup, res = _support(D, i - 1)
+        lo = min(D.l[i - 1], D.l[i])
+        hi = max(D.h[i - 1], D.h[i])
+        if (D.c[i] > D.e200[i] and c1 < o1 and c2 > o2 and c2 >= o1 and o2 <= c1
+                and lo <= sup + 0.5 * D.atr[i]):
+            out.append((i, 1, c2 - lo + 0.2 * D.atr[i]))
+        elif (D.c[i] < D.e200[i] and c1 > o1 and c2 < o2 and c2 <= o1 and o2 >= c1
+              and hi >= res - 0.5 * D.atr[i]):
+            out.append((i, -1, hi - c2 + 0.2 * D.atr[i]))
+    return out
+
+
+def sig_insidebar(D):
+    """Inside-Bar-Ausbruch im Trend: Kerze i-1 liegt komplett in Mutterkerze i-2,
+    Kerze i schliesst über (Long) bzw. unter (Short) der Mutterkerze."""
+    out = []
+    for i in range(201, D.n - 1):
+        mh, ml = D.h[i - 2], D.l[i - 2]
+        if not (D.h[i - 1] <= mh and D.l[i - 1] >= ml):
+            continue
+        if D.c[i] > mh and D.c[i] > D.e200[i] and D.e20[i] > D.e50[i]:
+            out.append((i, 1, D.c[i] - D.l[i - 1] + 0.2 * D.atr[i]))
+        elif D.c[i] < ml and D.c[i] < D.e200[i] and D.e20[i] < D.e50[i]:
+            out.append((i, -1, D.h[i - 1] - D.c[i] + 0.2 * D.atr[i]))
+    return out
+
+
 def sig_coin(D):
     """Münzwurf: zufällige Richtung zu zufälligen Zeiten – zeigt, welche Trefferquote es 'gratis' gibt."""
     rng = np.random.default_rng(42)
@@ -182,6 +248,9 @@ STRATEGIES = {
     "Liq-Sweep": sig_sweep,
     "EMA-Pullback": sig_pullback,
     "Supply/Demand": sig_zones,
+    "PA Pin-Bar": sig_pinbar,
+    "PA Engulfing": sig_engulfing,
+    "PA Inside-Bar": sig_insidebar,
 }
 
 # Ausstiege: (Name, Ziel in R oder None = Indikator-Ausstieg)
@@ -289,7 +358,7 @@ def run_lab(h1: pd.DataFrame) -> dict:
 def lab_report(res: dict, fmt_date=lambda t: f"{t:%d.%m.%y}") -> list[str]:
     def line(r):
         i, o = r["is"], r["oos"]
-        verdict = "✅ belastbar" if o["exp"] > 0 and o["t"] >= 2 and i["t"] >= 3 else \
+        verdict = "✅ belastbar" if o["exp"] > 0 and o["t"] >= 2 and i["t"] >= 3 and o["n"] >= 30 else \
                   ("🟡 positiv, aber evtl. Zufall" if o["exp"] > 0 else "❌ OOS negativ")
         return (f"<b>{r['name']}</b> – {verdict}\n"
                 f"  IS: {i['n']} T · {i['win']:.0f} % · {i['exp']:+.2f} R/T · t {i['t']:.1f}\n"
@@ -303,7 +372,7 @@ def lab_report(res: dict, fmt_date=lambda t: f"{t:%d.%m.%y}") -> list[str]:
         f"Daten: {fmt_date(res['start'])}–{fmt_date(res['end'])}",
         f"Auswahl auf {fmt_date(res['start'])}–{fmt_date(res['split'])} (IS),",
         f"Prüfung auf {fmt_date(res['split'])}–{fmt_date(res['end'])} (OOS, vorher unbekannt)",
-        f"Kosten {COST:.2f} $/Trade abgezogen · T = Trades · ✅ = IS t ≥ 3 und OOS t ≥ 2",
+        f"Kosten {COST:.2f} $/Trade abgezogen · T = Trades · ✅ = IS t ≥ 3, OOS t ≥ 2 und ≥ 30 OOS-Trades",
         "",
         "🪙 <b>Münzwurf-Vergleich</b> (zufällige Einstiege, Trefferquote · R/T):",
         " · ".join(f"{k}: {v['win']:.0f} % ({v['exp']:+.2f})" for k, v in res["coin"].items()),
@@ -316,6 +385,14 @@ def lab_report(res: dict, fmt_date=lambda t: f"{t:%d.%m.%y}") -> list[str]:
         msg += ["🏆 <b>Höchste Trefferquote (mit Gewinn im IS)</b>", line(res["best_win"]), ""]
     if res["best_exp"] and res["best_exp"] is not res["best_win"]:
         msg += ["💰 <b>Höchster Gewinn pro Trade (IS)</b>", line(res["best_exp"]), ""]
+    msg += ["🕯 <b>Price Action</b> (je Muster die im IS beste Variante):"]
+    for pa in ("PA Pin-Bar", "PA Engulfing", "PA Inside-Bar"):
+        cand = [r for r in res["rows"] if r["name"].startswith(pa) and r["is"]["n"] >= MIN_IS_TRADES]
+        if cand:
+            msg.append(line(max(cand, key=lambda r: r["is"]["exp"])))
+        else:
+            msg.append(f"<b>{pa}</b>: zu wenige Trades")
+    msg += [""]
     msg += [f"📋 <b>Alle profitablen IS-Varianten</b> ({len(pos)} von {len(rows)}), nach Trefferquote:"]
     for r in pos[:10]:
         msg.append(line(r))
