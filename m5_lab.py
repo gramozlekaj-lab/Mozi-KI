@@ -1,7 +1,8 @@
 """
 Mozi KI – M5-Labor (Kontext H1/H4, Einstieg M5)
 ===============================================
-Daten: Dukascopy XAU/USD M5 (gratis, mehrere Jahre), geladen mit dukascopy-node.
+Daten: Dukascopy XAU/USD M1 (gratis, mehrere Jahre), geladen mit dukascopy-node.
+Setups werden auf M5 erkannt, Trades Minute für Minute auf M1 verfolgt.
 
 Gemessen wird so, wie der User handelt:
   • TREFFER = Kurs läuft nach dem Entry mindestens 40 Pips (4.00 $) ins Plus,
@@ -34,7 +35,7 @@ import gold_signal_bot as G
 
 PIP40 = 4.0          # 40 Pips = 4.00 $ (1 Pip = 0.10 $)
 COST = 0.30
-MAX_HOLD = 288       # max. 24 h im Trade (M5)
+MAX_HOLD = 1440      # max. 24 h im Trade (Verfolgung auf M1)
 ENTRY_WAIT = 48      # Limit-Order max. 4 h gültig
 IS_SHARE = 0.70
 MODES = ["40P", "1R", "2R", "3R"]
@@ -47,7 +48,7 @@ def download_dukascopy(start: str = START) -> pd.DataFrame:
     os.makedirs(out_dir, exist_ok=True)
     to = pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d")
     cmd = ["npx", "--yes", "dukascopy-node@1.52.0", "-i", "xauusd", "-from", start, "-to", to,
-           "-t", "m5", "-f", "csv", "-dir", out_dir, "-s", "-r", "3", "-bs", "10", "-bp", "300"]
+           "-t", "m1", "-f", "csv", "-dir", out_dir, "-s", "-r", "3", "-bs", "10", "-bp", "300"]
     chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
     if chrome:
         cmd += ["--chrome-path", chrome]
@@ -80,9 +81,20 @@ def to_h1(m5: pd.DataFrame) -> pd.DataFrame:
     return m5.resample("1h").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
 
 
+def to_m5(m1: pd.DataFrame) -> pd.DataFrame:
+    return m1.resample("5min").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
+
+
 # ---------------------------------------------------------------- Kontext-Arrays
 class Ctx:
-    def __init__(self, m5: pd.DataFrame, h1: pd.DataFrame):
+    def __init__(self, m5: pd.DataFrame, h1: pd.DataFrame, m1: pd.DataFrame):
+        # M1 für die Trade-Verfolgung
+        self.o1, self.h1_, self.l1, self.c1 = (m1[x].to_numpy() for x in ("Open", "High", "Low", "Close"))
+        self.n1 = len(m1)
+        t1 = m1.index.tz_convert("UTC").to_numpy()
+        t5 = m5.index.tz_convert("UTC").to_numpy()
+        self.m1_start = np.searchsorted(t1, t5)                       # erste M1-Kerze je M5-Kerze
+        self.m1_end = np.r_[self.m1_start[1:], self.n1]
         self.idx = m5.index
         self.o, self.h = m5["Open"].to_numpy(), m5["High"].to_numpy()
         self.l, self.c = m5["Low"].to_numpy(), m5["Close"].to_numpy()
@@ -136,12 +148,14 @@ class Ctx:
 # ---------------------------------------------------------------- Signale
 # Rückgabe: Liste von (fill_index, entry, richtung, stop_abstand)
 def market_entry(C, i, d, stop_price):
+    """Einstieg zur Eröffnung der nächsten M5-Kerze. Rückgabe (k_m5, j_m1, entry, d, dist, limit)."""
     k = i + 1
-    if k >= C.n:
+    if k >= C.n or C.m1_start[k] >= C.n1:
         return None
-    e = C.o[k]
+    j = C.m1_start[k]
+    e = C.o1[j]
     dist = (e - stop_price) * d
-    return (k, e, d, dist) if dist > 0.5 else None
+    return (k, j, e, d, dist, False) if dist > 0.5 else None
 
 
 def sig_engulfing(C):
@@ -208,51 +222,81 @@ def sig_ict(C, m5, h1):
         i = st["i"]
         for k in range(i + 1, min(C.n, i + 1 + ENTRY_WAIT)):
             if (d == 1 and C.l[k] <= e) or (d == -1 and C.h[k] >= e):
+                a, b = C.m1_start[k], C.m1_end[k]
+                seg = C.l1[a:b] <= e if d == 1 else C.h1_[a:b] >= e
+                if not seg.any():
+                    continue
+                j = a + int(np.argmax(seg))                      # Fill-Minute
                 dist = (e - sl) * d
                 if dist > 0.5:
-                    out.append((k, e, d, dist))
+                    out.append((k, j, e, d, dist, True))
                 break
     return out
 
 
 # ---------------------------------------------------------------- Trade-Verwaltung
-def manage(C, k, e, d, dist, mode):
-    """Trade ab Kerze k. Gibt (R, treffer40) zurück. BE nach +40 Pips (ab Folgekerze)."""
-    sl = e - d * dist
-    tp = e + d * (PIP40 if mode == "40P" else dist * float(mode[:-1]))
-    be_on, hit = False, False
-    end = min(C.n, k + MAX_HOLD)
-    for m in range(k, end):
-        hi, lo = C.h[m], C.l[m]
-        if (d == 1 and lo <= sl) or (d == -1 and hi >= sl):
-            return (0.0 if be_on else -1.0) - COST / dist, hit
-        if (d == 1 and hi >= tp) or (d == -1 and lo <= tp):
-            return abs(tp - e) / dist - COST / dist, hit or abs(tp - e) >= PIP40
-        if (hi - e if d == 1 else e - lo) >= PIP40:
-            hit = True
-            if not be_on:
-                be_on, sl = True, e
-    return d * (C.c[end - 1] - e) / dist - COST / dist, hit
+def _first(mask, start=0):
+    if start >= len(mask):
+        return None
+    w = mask[start:]
+    return start + int(np.argmax(w)) if w.any() else None
+
+
+def manage(C, j, e, d, dist, mode, limit=False):
+    """Trade auf M1 ab Minute j. Gibt (R, treffer40) zurück.
+    Stop vor Ziel in derselben Minute = Verlust. BE nach +40 Pips, aktiv ab der Folgeminute.
+    limit=True: in der Fill-Minute zählt nur der Stop (Hoch/Tief könnte vor dem Fill liegen)."""
+    end = min(C.n1, j + MAX_HOLD)
+    hi, lo = C.h1_[j:end], C.l1[j:end]
+    fav = (hi - e) if d == 1 else (e - lo)
+    adv = (e - lo) if d == 1 else (hi - e)
+    if limit and len(fav):
+        fav = fav.copy()
+        fav[0] = -np.inf
+    tpd = PIP40 if mode == "40P" else dist * float(mode[:-1])
+    big = 10 ** 9
+    i_stop = _first(adv >= dist)
+    i_tp = _first(fav >= tpd)
+    i_be = _first(fav >= PIP40)
+    s_, t_, b_ = (big if x is None else x for x in (i_stop, i_tp, i_be))
+    cost = COST / dist
+    if s_ <= min(t_, b_) and s_ < big:
+        return -1.0 - cost, False
+    if t_ <= b_ and t_ < big:
+        return tpd / dist - cost, tpd >= PIP40
+    if b_ < big:                                      # +40 Pips erreicht → BE ab nächster Minute
+        i_bes = _first(adv >= 0, b_ + 1)
+        i_tp2 = _first(fav >= tpd, b_ + 1) if t_ >= big else t_
+        bs, tp2 = (big if x is None else x for x in (i_bes, i_tp2))
+        if bs <= tp2 and bs < big:
+            return 0.0 - cost, True
+        if tp2 < big:
+            return tpd / dist - cost, True
+        return d * (C.c1[end - 1] - e) / dist - cost, True
+    return d * (C.c1[end - 1] - e) / dist - cost, False
 
 
 def coin_twin(C, trades, seed):
+    """Gleiche Anzahl Trades, gleiche Stop-Abstände, zufällige Zeit (Killzone) und Richtung."""
     rng = np.random.default_rng(seed)
-    kz_idx = np.flatnonzero(C.kz[:-1])
+    kz_idx = np.flatnonzero(C.kz[:-1]) + 1
+    kz_idx = kz_idx[C.m1_start[kz_idx] < C.n1]
     out = []
-    for k, e, d, dist in trades:
-        j = int(rng.choice(kz_idx)) + 1
-        out.append((j, C.o[j], 1 if rng.random() < 0.5 else -1, dist))
+    for k, j, e, d, dist, lim in trades:
+        kk = int(rng.choice(kz_idx))
+        jj = C.m1_start[kk]
+        out.append((kk, jj, C.o1[jj], 1 if rng.random() < 0.5 else -1, dist, False))
     return out
 
 
 def evaluate(C, trades, split_k):
     res = {}
     for mode in MODES:
-        rr = [(k,) + manage(C, k, e, d, dist, mode) for k, e, d, dist in trades]
+        rr = [(k,) + manage(C, j, e, d, dist, mode, lim) for k, j, e, d, dist, lim in trades]
         res[mode] = rr
     hits = [h for _, _, h in res["40P"]]
     out = {"n": len(trades), "hit": np.mean(hits) * 100 if hits else 0.0,
-           "stop": np.mean([t[3] for t in trades]) if trades else 0.0, "modes": {},
+           "stop": np.mean([t[4] for t in trades]) if trades else 0.0, "modes": {},
            "raw40": res["40P"]}
     for mode, rr in res.items():
         ins = np.array([r for k, r, _ in rr if k < split_k])
@@ -270,9 +314,10 @@ def _st(r):
 
 
 # ---------------------------------------------------------------- Labor
-def run_m5_lab(m5: pd.DataFrame) -> dict:
+def run_m5_lab(m1: pd.DataFrame) -> dict:
+    m5 = to_m5(m1)
     h1 = to_h1(m5)
-    C = Ctx(m5, h1)
+    C = Ctx(m5, h1, m1)
     split_k = int(C.n * IS_SHARE)
     days = max(len({C.td[i] for i in np.flatnonzero(C.kz)}), 1)
     strategies = {
@@ -310,7 +355,7 @@ def run_m5_lab(m5: pd.DataFrame) -> dict:
 def report(lab: dict) -> list[str]:
     f = lambda t: f"{t:%d.%m.%y}"
     msg = [
-        "🔬 <b>M5-Labor Gold</b> (Kontext H1, Entry M5, Dukascopy)",
+        "🔬 <b>M5-Labor Gold</b> (Kontext H1, Setup M5, Verfolgung M1, Dukascopy)",
         f"Daten {f(lab['start'])}–{f(lab['end'])} · IS bis {f(lab['split'])}, danach OOS",
         "Treffer = +40 Pips vor dem Stop · danach BE · Kosten 0.30 $",
         "",
