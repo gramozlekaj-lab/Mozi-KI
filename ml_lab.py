@@ -37,8 +37,8 @@ def _sklearn():
         from sklearn.ensemble import HistGradientBoostingClassifier  # noqa
     except ImportError:
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "scikit-learn"], check=True)
-    from sklearn.ensemble import HistGradientBoostingClassifier
-    return HistGradientBoostingClassifier
+    from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
+    return HistGradientBoostingClassifier, HistGradientBoostingRegressor
 
 
 def _rsi(c, n=14):
@@ -166,40 +166,50 @@ def _t(r):
 
 
 def run_ml(m1: pd.DataFrame) -> dict:
-    HGB = _sklearn()
+    HGB, HGBR = _sklearn()
     data, feats, C = build_dataset(m1)
     years = sorted(data["year"].unique())
-    out = {"years": {}, "all": [], "base_all": [], "stop": data["stop"].mean(), "n_cand": len(data)}
+    out = {"n_cand": len(data), "stop": data["stop"].mean(),
+           "models": {"hit": {"years": {}, "all": [], "hits": []},
+                      "r": {"years": {}, "all": [], "hits": []}},
+           "base_all": [], "base_hits": []}
     for y in [yy for yy in years if yy >= FIRST_TEST_YEAR]:
         tr = data[data["year"] < y]
         te = data[data["year"] == y]
         if len(tr) < 5000 or len(te) < 100:
             continue
-        # 2 Tage Abstand zwischen Training und Test (Labels schauen bis 24 h voraus)
-        last_day = sorted(tr["day"].unique())[-2:]
+        last_day = sorted(tr["day"].unique())[-2:]       # 2 Tage Abstand (Labels schauen 24 h voraus)
         tr = tr[~tr["day"].isin(last_day)]
-        model = HGB(max_iter=250, learning_rate=0.05, max_leaf_nodes=31, min_samples_leaf=300,
-                    l2_regularization=1.0, random_state=0)
-        model.fit(tr[feats], tr["hit"].astype(int))
-        p_tr = model.predict_proba(tr[feats])[:, 1]
-        days_tr = tr["day"].nunique()
-        q = 1 - min(0.9, TRADES_PER_DAY * days_tr / len(tr) * 1.5)   # etwas Reserve wegen Mindestabstand
-        thr = float(np.quantile(p_tr, q))
-        p_te = model.predict_proba(te[feats])[:, 1]
-        sel = select(te, p_te, thr)
-        days_te = te["day"].nunique()
-        out["years"][y] = {
-            "n": len(sel), "per_day": len(sel) / max(days_te, 1),
-            "hit": sel["hit"].mean() * 100 if len(sel) else 0.0,
-            "base_hit": te["hit"].mean() * 100,
-            "r": sel["R"].mean() if len(sel) else 0.0, "base_r": te["R"].mean(),
-            "t": _t(sel["R"]), "stop": sel["stop"].mean() if len(sel) else 0.0,
-            "auc": _auc(te["hit"].to_numpy(), p_te),
-        }
-        out["all"] += list(sel["R"])
+        days_tr, days_te = tr["day"].nunique(), te["day"].nunique()
+        q = 1 - min(0.9, TRADES_PER_DAY * days_tr / len(tr) * 1.5)
         out["base_all"] += list(te["R"])
-        out.setdefault("hits", []).extend(list(sel["hit"]))
-        out.setdefault("base_hits", []).extend(list(te["hit"]))
+        out["base_hits"] += list(te["hit"])
+        for key in ("hit", "r"):
+            if key == "hit":
+                model = HGB(max_iter=250, learning_rate=0.05, max_leaf_nodes=31, min_samples_leaf=300,
+                            l2_regularization=1.0, random_state=0)
+                model.fit(tr[feats], tr["hit"].astype(int))
+                p_tr = model.predict_proba(tr[feats])[:, 1]
+                p_te = model.predict_proba(te[feats])[:, 1]
+            else:
+                model = HGBR(max_iter=250, learning_rate=0.05, max_leaf_nodes=31, min_samples_leaf=300,
+                             l2_regularization=1.0, random_state=0)
+                model.fit(tr[feats], tr["R"].clip(-1.5, 3.0))
+                p_tr = model.predict(tr[feats])
+                p_te = model.predict(te[feats])
+            thr = float(np.quantile(p_tr, q))
+            sel = select(te, p_te, thr)
+            res = out["models"][key]
+            res["years"][y] = {
+                "n": len(sel), "per_day": len(sel) / max(days_te, 1),
+                "hit": sel["hit"].mean() * 100 if len(sel) else 0.0,
+                "base_hit": te["hit"].mean() * 100,
+                "r": sel["R"].mean() if len(sel) else 0.0, "base_r": te["R"].mean(),
+                "t": _t(sel["R"]),
+                "auc": _auc(te["hit"].to_numpy(), p_te) if key == "hit" else _auc(te["R"].to_numpy() > 0, p_te),
+            }
+            res["all"] += list(sel["R"])
+            res["hits"] += list(sel["hit"])
     return out
 
 
@@ -218,31 +228,27 @@ def report(res: dict) -> list[str]:
         "🤖 <b>KI-Labor Gold</b> (Machine Learning, Walk-Forward)",
         f"{res['n_cand']:,}".replace(",", "'") + " Kandidaten (alle 15 Min in den Killzones, Long & Short)",
         f"Stop 1.5×ATR (Ø {res['stop']:.1f} $) · Treffer = +40 Pips vor Stop · Ausstieg bei +40 Pips",
-        "Das Modell kennt pro Testjahr NUR die Jahre davor.",
-        "Trennschärfe (AUC): 0.50 = Zufall · 0.55 = schwach · 0.60+ = deutlich",
-        "",
-        "📅 <b>Pro Testjahr</b> – KI-Auswahl vs. alle Kandidaten (Münzwurf)",
+        "Das Modell kennt pro Testjahr NUR die Jahre davor · AUC 0.50 = Zufall, 0.60+ = deutlich",
     ]
-    for y, v in res["years"].items():
-        better = v["hit"] > v["base_hit"] and v["r"] > v["base_r"]
-        msg.append(f"<b>{y}</b>: {v['n']} T ({v['per_day']:.1f}/Tag) · AUC {v['auc']:.2f}"
-                   f"{' ✅' if better else ''}")
-        msg.append(f"  Treffer {v['hit']:.0f} % vs {v['base_hit']:.0f} % · "
-                   f"R/T {v['r']:+.2f} vs {v['base_r']:+.2f} · t {v['t']:.1f}")
-    if res["all"]:
-        r, b = np.array(res["all"]), np.array(res["base_all"])
-        hit = np.mean(res["hits"]) * 100
-        bhit = np.mean(res["base_hits"]) * 100
-        t = _t(r)
-        ok = r.mean() > 0 and t >= 2 and hit > bhit
-        msg += [
-            "",
-            "📊 <b>Alle Testjahre zusammen</b>",
-            f"{len(r)} Trades · Treffer <b>{hit:.0f} %</b> vs {bhit:.0f} % · "
-            f"R/T <b>{r.mean():+.2f}</b> vs {b.mean():+.2f} · t {t:.1f}",
-            "Urteil: " + ("✅ Die KI schlägt den Zufall – Kandidat für Live-Test"
-                          if ok else "❌ Kein belastbarer Vorteil gegenüber dem Zufall"),
-        ]
-    else:
-        msg += ["", "Zu wenige Daten für einen Test."]
+    names = {"hit": "🎯 <b>Modell A – lernt Treffer</b> (+40 Pips)",
+             "r": "💰 <b>Modell B – lernt Gewinn in R</b>"}
+    for key in ("hit", "r"):
+        m = res["models"][key]
+        msg += ["", names[key]]
+        for y, v in m["years"].items():
+            better = v["hit"] > v["base_hit"] and v["r"] > v["base_r"]
+            msg.append(f"<b>{y}</b>: {v['n']} T ({v['per_day']:.1f}/Tag) · AUC {v['auc']:.2f}"
+                       f"{' ✅' if better else ''}")
+            msg.append(f"  Treffer {v['hit']:.0f} % vs {v['base_hit']:.0f} % · "
+                       f"R/T {v['r']:+.2f} vs {v['base_r']:+.2f} · t {v['t']:.1f}")
+        if m["all"]:
+            r = np.array(m["all"])
+            b = np.array(res["base_all"])
+            hit, bhit = np.mean(m["hits"]) * 100, np.mean(res["base_hits"]) * 100
+            t = _t(r)
+            ok = r.mean() > 0 and t >= 2
+            msg += [f"Gesamt: {len(r)} T · Treffer <b>{hit:.0f} %</b> vs {bhit:.0f} % · "
+                    f"R/T <b>{r.mean():+.2f}</b> vs {b.mean():+.2f} · t {t:.1f}",
+                    "Urteil: " + ("✅ schlägt den Zufall – Kandidat für Live-Test" if ok
+                                  else "❌ kein belastbarer Vorteil")]
     return msg
