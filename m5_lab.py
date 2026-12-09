@@ -38,7 +38,7 @@ MAX_HOLD = 288       # max. 24 h im Trade (M5)
 ENTRY_WAIT = 48      # Limit-Order max. 4 h gültig
 IS_SHARE = 0.70
 MODES = ["40P", "1R", "2R", "3R"]
-START = "2024-01-01"
+START = "2021-01-01"
 
 
 # ---------------------------------------------------------------- Daten
@@ -252,7 +252,8 @@ def evaluate(C, trades, split_k):
         res[mode] = rr
     hits = [h for _, _, h in res["40P"]]
     out = {"n": len(trades), "hit": np.mean(hits) * 100 if hits else 0.0,
-           "stop": np.mean([t[3] for t in trades]) if trades else 0.0, "modes": {}}
+           "stop": np.mean([t[3] for t in trades]) if trades else 0.0, "modes": {},
+           "raw40": res["40P"]}
     for mode, rr in res.items():
         ins = np.array([r for k, r, _ in rr if k < split_k])
         oos = np.array([r for k, r, _ in rr if k >= split_k])
@@ -285,7 +286,22 @@ def run_m5_lab(m5: pd.DataFrame) -> dict:
         coins = [evaluate(C, coin_twin(C, trades, s), split_k) for s in range(3)]
         coin_hit = np.mean([c["hit"] for c in coins]) if trades else 0.0
         coin_exp = {m: np.mean([c["modes"][m]["oos"]["exp"] for c in coins]) for m in MODES} if trades else {}
+        coin_exp_is = {m: np.mean([c["modes"][m]["is"]["exp"] for c in coins]) for m in MODES} if trades else {}
         ev["coin_hit"], ev["coin_exp"], ev["per_day"] = coin_hit, coin_exp, len(trades) / days
+        ev["coin_exp_is"] = coin_exp_is
+        # Jahres-Aufschlüsselung: Strategie vs. Münzwurf (40P)
+        years = {}
+        for src, key in [(ev["raw40"], "s")] + [(c["raw40"], "c") for c in coins]:
+            for k, r, hit in src:
+                y = C.idx[k].year
+                d = years.setdefault(y, {"s": [], "c": []})
+                d[key].append((r, hit))
+        ev["years"] = {y: {"n": len(v["s"]),
+                           "hit": np.mean([h for _, h in v["s"]]) * 100 if v["s"] else 0.0,
+                           "chit": np.mean([h for _, h in v["c"]]) * 100 if v["c"] else 0.0,
+                           "r": np.mean([r for r, _ in v["s"]]) if v["s"] else 0.0,
+                           "cr": np.mean([r for r, _ in v["c"]]) if v["c"] else 0.0}
+                       for y, v in sorted(years.items())}
         results[name] = ev
     return {"res": results, "start": C.idx[0], "split": C.idx[min(split_k, C.n - 1)],
             "end": C.idx[-1], "days": days}
@@ -316,6 +332,14 @@ def report(lab: dict) -> list[str]:
             "R/Trade OOS: " + " · ".join(
                 f"{m} {ev['modes'][m]['oos']['exp']:+.2f}" for m in MODES),
             "Münzwurf OOS: " + " · ".join(f"{m} {ev['coin_exp'][m]:+.2f}" for m in MODES),
+            "R/Trade IS: " + " · ".join(f"{m} {ev['modes'][m]['is']['exp']:+.2f}" for m in MODES),
+            "Münzwurf IS: " + " · ".join(f"{m} {ev['coin_exp_is'][m]:+.2f}" for m in MODES),
+            "📅 Pro Jahr (40P): Treffer vs. Münzwurf · R/T vs. Münzwurf",
+        ] + [
+            f"  {y}: {v['n']} T · {v['hit']:.0f} % vs {v['chit']:.0f} % · {v['r']:+.2f} vs {v['cr']:+.2f}"
+            f"{' ✅' if v['hit'] > v['chit'] and v['r'] > v['cr'] else ''}"
+            for y, v in ev["years"].items()
+        ] + [
             f"Bester Ausstieg (IS): {best} → IS {b['is']['exp']:+.2f} (t {b['is']['t']:.1f}) · "
             f"OOS {b['oos']['exp']:+.2f} (t {b['oos']['t']:.1f})",
             "",
