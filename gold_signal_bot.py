@@ -573,6 +573,23 @@ def run_test() -> None:
     send("\n".join(lines))
     print("\n".join(lines))
 
+    # ---- Strategie-Labor (2 Jahre H1) als zweite Nachricht
+    try:
+        import strategy_lab
+    except ImportError:
+        return
+    h1_long = drop_running(download("1h", "730d"), 60, now)
+    report = strategy_lab.lab_report(strategy_lab.run_lab(h1_long))
+    chunk = []
+    for ln in report:
+        if sum(len(x) + 1 for x in chunk) + len(ln) > 3800:
+            send("\n".join(chunk))
+            chunk = []
+        chunk.append(ln)
+    if chunk:
+        send("\n".join(chunk))
+    print("\n".join(report))
+
 
 def main() -> None:
     if not TOKEN or not CHAT_ID:
