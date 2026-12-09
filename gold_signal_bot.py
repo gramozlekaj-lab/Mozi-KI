@@ -577,10 +577,11 @@ def run_test() -> None:
     send("\n".join(lines))
     print("\n".join(lines))
 
-    # ---- M5-Labor (Dukascopy, mehrere Jahre) als zweite Nachricht
+    # ---- KI-Labor (Machine Learning auf Dukascopy-Daten) als zweite Nachricht
     try:
         import m5_lab
-        report = m5_lab.report(m5_lab.run_m5_lab(m5_lab.download_dukascopy()))
+        import ml_lab
+        report = ml_lab.report(ml_lab.run_ml(m5_lab.download_dukascopy()))
     except Exception as exc:  # Fehler melden statt still abbrechen
         report = ["⚠️ <b>M5-Labor konnte nicht laufen</b>", "",
                   str(exc).replace("<", "‹").replace(">", "›")[-1500:]]
