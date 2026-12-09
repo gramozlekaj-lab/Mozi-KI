@@ -54,6 +54,7 @@ MIN_RR = 2.0            # Mindest-Chance-Risiko
 ENTRY_MODE = "mitte"     # Entry: "mitte" = FVG-Mitte, "kante" = FVG-Kante, "markt" = sofort bei MSS
 TP_MODE = "liq"         # Ziel: "liq" = nächste Liquidität, "2R" = fix 2× Risiko
 MIN_SCORE = 2           # gesendet ab: 4 = nur A+, 3 = A und A+, 2 = B, A und A+
+TARGET_DAYS = 10        # H1-Swings der letzten 10 Tage als mögliche Ziele
 H1_LIQ_DAYS = 5         # H1-Swing-Hochs/-Tiefs der letzten 5 Tage zählen als Liquidität
 LIVE_MAX_AGE = timedelta(minutes=45)
 ENTRY_WAIT = 48         # Backtest: max. 4 h warten bis Entry
@@ -170,8 +171,10 @@ class Market:
         hh, hl = h1["High"].to_numpy(), h1["Low"].to_numpy()
         sh, sl = swings(hh, hl)
         confirm = (h1.index + timedelta(hours=1 + FRACTAL)).tz_convert("UTC").to_numpy()
-        self.h1_highs = [(hh[j], confirm[j]) for j in np.flatnonzero(sh)]
-        self.h1_lows = [(hl[j], confirm[j]) for j in np.flatnonzero(sl)]
+        jh, jl = np.flatnonzero(sh), np.flatnonzero(sl)
+        oh, ol = np.argsort(confirm[jh], kind="stable"), np.argsort(confirm[jl], kind="stable")
+        self.h1_hi_lvl, self.h1_hi_conf = hh[jh][oh], confirm[jh][oh]
+        self.h1_lo_lvl, self.h1_lo_conf = hl[jl][ol], confirm[jl][ol]
         self.m5_close_utc = m5_close
 
     def side(self, sign: int) -> dict:
@@ -257,12 +260,11 @@ def detect(mk: Market, sd: dict, i: int):
     # HTF-Liquidität: PDL/PDH, Asia, London, H1-Swings der letzten Tage
     sweep_levels, targets = mk.levels(d, sign)
     s_close = mk.m5_close_utc[s]
-    h1_pool = mk.h1_lows if sign == 1 else mk.h1_highs
+    p_lvl, p_conf = (mk.h1_lo_lvl, mk.h1_lo_conf) if sign == 1 else (mk.h1_hi_lvl, mk.h1_hi_conf)
     h1_name = "H1-Swing-Tief" if sign == 1 else "H1-Swing-Hoch"
-    for lvl, conf in h1_pool:
-        if conf >= s_close or conf < s_close - np.timedelta64(H1_LIQ_DAYS, "D") \
-                or conf < mk.m5_close_utc[0]:
-            continue
+    lo_t = max(s_close - np.timedelta64(H1_LIQ_DAYS, "D"), mk.m5_close_utc[0])
+    a0, a1 = np.searchsorted(p_conf, lo_t), np.searchsorted(p_conf, s_close)
+    for lvl, conf in zip(p_lvl[a0:a1], p_conf[a0:a1]):
         sweep_levels.append((h1_name, lvl * sign, int(np.searchsorted(mk.m5_close_utc, conf))))
 
     swept, htf = None, False
@@ -326,10 +328,12 @@ def detect(mk: Market, sd: dict, i: int):
         if vfrom <= i and lvl > leg_high and h[vfrom:i + 1].max() < lvl:
             cands.append((lvl, name))
     t_close = mk.m5_close_utc[i]
-    pool = mk.h1_highs if sign == 1 else mk.h1_lows
-    for lvl, conf in pool:
+    p_lvl, p_conf = (mk.h1_hi_lvl, mk.h1_hi_conf) if sign == 1 else (mk.h1_lo_lvl, mk.h1_lo_conf)
+    lo_t = max(t_close - np.timedelta64(TARGET_DAYS, "D"), mk.m5_close_utc[0])
+    b0, b1 = np.searchsorted(p_conf, lo_t), np.searchsorted(p_conf, t_close, side="right")
+    for lvl, conf in zip(p_lvl[b0:b1], p_conf[b0:b1]):
         lvl = lvl * sign
-        if conf > t_close or lvl <= leg_high or conf < mk.m5_close_utc[0]:
+        if lvl <= leg_high:
             continue
         p0 = np.searchsorted(mk.m5_close_utc, conf)
         if p0 <= i and h[p0:i + 1].max() < lvl:
@@ -573,13 +577,13 @@ def run_test() -> None:
     send("\n".join(lines))
     print("\n".join(lines))
 
-    # ---- Strategie-Labor (2 Jahre H1) als zweite Nachricht
+    # ---- M5-Labor (Dukascopy, mehrere Jahre) als zweite Nachricht
     try:
-        import strategy_lab
-    except ImportError:
-        return
-    h1_long = drop_running(download("1h", "730d"), 60, now)
-    report = strategy_lab.lab_report(strategy_lab.run_lab(h1_long))
+        import m5_lab
+        report = m5_lab.report(m5_lab.run_m5_lab(m5_lab.download_dukascopy()))
+    except Exception as exc:  # Fehler melden statt still abbrechen
+        report = ["⚠️ <b>M5-Labor konnte nicht laufen</b>", "",
+                  str(exc).replace("<", "‹").replace(">", "›")[-1500:]]
     chunk = []
     for ln in report:
         if sum(len(x) + 1 for x in chunk) + len(ln) > 3800:
