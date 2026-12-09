@@ -234,6 +234,110 @@ def sig_ict(C, m5, h1):
     return out
 
 
+# ---------------------------------------------------------------- SMC: H1-Order-Block + M5-CHoCH
+def h1_order_blocks(h1: pd.DataFrame, discount_only=True):
+    """BOS auf H1 (Schluss über/unter dem letzten bestätigten Swing) → Order Block =
+    letzte Gegenkerze vor dem Impuls. Rückgabe: Liste (richtung, unten, oben, gültig_ab_utc),
+    dazu der H1-Struktur-Trend je H1-Kerze und deren Schlusszeiten."""
+    o, h, l, c = (h1[x].to_numpy() for x in ("Open", "High", "Low", "Close"))
+    sh, sl = G.swings(h, l)
+    n = len(h1)
+    close_t = (h1.index + timedelta(hours=1)).tz_convert("UTC").to_numpy()
+    obs, trend = [], np.zeros(n, int)
+    last_sh = last_sl = None          # Index des letzten bestätigten Swings
+    used_sh = used_sl = None
+    tr = 0
+    for m in range(n):
+        j = m - G.FRACTAL
+        if j >= 0 and sh[j]:
+            last_sh = j
+        if j >= 0 and sl[j]:
+            last_sl = j
+        if last_sh is not None and c[m] > h[last_sh] and used_sh != last_sh:
+            used_sh, tr = last_sh, 1
+            a = last_sh
+            ls = a + int(np.argmin(l[a:m + 1]))                    # Start des Impulses
+            for q in range(ls, max(ls - 6, -1), -1):                # letzte bärische Kerze
+                if c[q] < o[q]:
+                    eq = (l[ls] + h[a:m + 1].max()) / 2
+                    if not discount_only or h[q] <= eq:
+                        obs.append((1, l[q], h[q], close_t[m]))
+                    break
+        elif last_sl is not None and c[m] < l[last_sl] and used_sl != last_sl:
+            used_sl, tr = last_sl, -1
+            a = last_sl
+            hs = a + int(np.argmax(h[a:m + 1]))
+            for q in range(hs, max(hs - 6, -1), -1):                # letzte bullische Kerze
+                if c[q] > o[q]:
+                    eq = (h[hs] + l[a:m + 1].min()) / 2
+                    if not discount_only or l[q] >= eq:
+                        obs.append((-1, l[q], h[q], close_t[m]))
+                    break
+        trend[m] = tr
+    return obs, trend, close_t
+
+
+def sig_smc(C, m5, h1, kz_only=True, discount_only=True, max_age_h=120, watch=36):
+    obs, trend, h1_close = h1_order_blocks(h1, discount_only)
+    t5 = m5.index.tz_convert("UTC").to_numpy()
+    pos = np.searchsorted(h1_close, t5, side="right") - 1
+    tr5 = np.where(pos >= 0, trend[np.clip(pos, 0, None)], 0)
+    sh5, sl5 = G.swings(C.h, C.l)
+    active, watching, out = [], [], []
+    p = 0
+    max_age = np.timedelta64(max_age_h, "h")
+    for i in range(C.n - 1):
+        while p < len(obs) and obs[p][3] <= t5[i]:
+            active.append(list(obs[p]) + [True])
+            p += 1
+        # aktive Order Blocks: erster Kontakt startet die Beobachtung
+        for ob in active:
+            if not ob[4]:
+                continue
+            if t5[i] - ob[3] > max_age:
+                ob[4] = False
+                continue
+            d, lo, hi = ob[0], ob[1], ob[2]
+            if (d == 1 and C.l[i] <= hi) or (d == -1 and C.h[i] >= lo):
+                ob[4] = False
+                watching.append({"d": d, "lo": lo, "hi": hi, "t": i,
+                                 "ext": C.l[i] if d == 1 else C.h[i]})
+        active = [ob for ob in active if ob[4]]
+        still = []
+        for w in watching:
+            d = w["d"]
+            if i > w["t"]:
+                w["ext"] = min(w["ext"], C.l[i]) if d == 1 else max(w["ext"], C.h[i])
+            a = C.atr[i]
+            broken = (d == 1 and C.c[i] < w["lo"] - 0.2 * a) or (d == -1 and C.c[i] > w["hi"] + 0.2 * a)
+            if broken or i - w["t"] > watch:
+                continue
+            # CHoCH auf M5: Schluss über dem letzten bestätigten M5-Swing-Hoch (Long) seit kurz vor dem Kontakt
+            done = False
+            if i > w["t"] and tr5[i] == d and (C.kz[i] or not kz_only):
+                lo_j = max(0, w["t"] - 12)
+                if d == 1:
+                    js = np.flatnonzero(sh5[lo_j:i - 1]) + lo_j
+                    js = js[js + G.FRACTAL <= i - 1]
+                    if len(js) and C.c[i] > C.h[js[-1]]:
+                        t = market_entry(C, i, 1, w["ext"] - 0.2 * a)
+                        if t:
+                            out.append(t)
+                        done = True
+                else:
+                    js = np.flatnonzero(sl5[lo_j:i - 1]) + lo_j
+                    js = js[js + G.FRACTAL <= i - 1]
+                    if len(js) and C.c[i] < C.l[js[-1]]:
+                        t = market_entry(C, i, -1, w["ext"] + 0.2 * a)
+                        if t:
+                            out.append(t)
+                        done = True
+            if not done:
+                still.append(w)
+        watching = still
+    return out
+
+
 # ---------------------------------------------------------------- Trade-Verwaltung
 def _first(mask, start=0):
     if start >= len(mask):
@@ -321,9 +425,9 @@ def run_m5_lab(m1: pd.DataFrame) -> dict:
     split_k = int(C.n * IS_SHARE)
     days = max(len({C.td[i] for i in np.flatnonzero(C.kz)}), 1)
     strategies = {
-        "ICT (Sweep+MSS+FVG)": sig_ict(C, m5, h1),
-        "Engulfing M5 an Level": sig_engulfing(C),
-        "Pin-Bar M5 an Level": sig_pinbar(C),
+        "SMC streng (OB im Discount, Killzone)": sig_smc(C, m5, h1, kz_only=True, discount_only=True),
+        "SMC ohne Discount-Filter": sig_smc(C, m5, h1, kz_only=True, discount_only=False),
+        "SMC ganztags": sig_smc(C, m5, h1, kz_only=False, discount_only=True),
     }
     results = {}
     for name, trades in strategies.items():
