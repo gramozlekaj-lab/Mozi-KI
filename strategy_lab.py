@@ -21,6 +21,7 @@ COST = 0.30          # USD pro Unze und Trade (Spread + Kommission, grob)
 IS_SHARE = 0.70      # Anteil In-Sample
 MAX_HOLD = 48        # max. 48 H1-Kerzen im Trade
 MIN_IS_TRADES = 30
+BE_USD = 3.0         # Break-even nach +3 $ (= 30 Pips bei 1 Pip = 0.10 $)
 
 
 # ---------------------------------------------------------------- Indikatoren
@@ -188,8 +189,10 @@ EXITS = [("0.3R", 0.3), ("0.5R", 0.5), ("1R", 1.0), ("2R", 2.0), ("EMA5", None)]
 
 
 # ---------------------------------------------------------------- Backtest
-def run_trades(D, signals, tp_r, session_only):
-    """Gibt Liste (eintritts_index, R) zurück."""
+def run_trades(D, signals, tp_r, session_only, be_usd=None, stop_mult=1.0):
+    """Gibt Liste (eintritts_index, R) zurück.
+    be_usd: Stop auf Einstieg, sobald der Trade so viele $ im Plus war (ab der Folgekerze).
+    stop_mult: Stop-Abstand vervielfachen ('High Risk': weiter Stop, Ziel in R bleibt gleich)."""
     trades = []
     busy_until = -1
     for i, d, dist in signals:
@@ -197,15 +200,17 @@ def run_trades(D, signals, tp_r, session_only):
             continue
         if session_only and not D.in_session[i]:
             continue
+        dist = dist * stop_mult
         k = i + 1
         e = D.o[k]
         sl = e - d * dist
+        be_done = False
         tp = e + d * dist * tp_r if tp_r else None
         r = None
         for m in range(k, min(D.n, k + MAX_HOLD)):
             hi, lo, cl = D.h[m], D.l[m], D.c[m]
             if (d == 1 and lo <= sl) or (d == -1 and hi >= sl):
-                r, exit_m = -1.0, m
+                r, exit_m = (0.0 if be_done else -1.0), m
                 break
             if tp is not None and ((d == 1 and hi >= tp) or (d == -1 and lo <= tp)):
                 r, exit_m = tp_r, m
@@ -213,6 +218,8 @@ def run_trades(D, signals, tp_r, session_only):
             if tp is None and ((d == 1 and cl > D.e5[m]) or (d == -1 and cl < D.e5[m])):
                 r, exit_m = d * (cl - e) / dist, m
                 break
+            if be_usd and not be_done and ((d == 1 and hi - e >= be_usd) or (d == -1 and e - lo >= be_usd)):
+                be_done, sl = True, e     # gilt ab der nächsten Kerze (vorsichtig)
         if r is None:
             exit_m = min(D.n, k + MAX_HOLD) - 1
             if exit_m < k + MAX_HOLD - 1:     # Daten zu Ende, Trade noch offen → ignorieren
@@ -226,7 +233,7 @@ def run_trades(D, signals, tp_r, session_only):
 
 def stats(trades):
     if not trades:
-        return {"n": 0, "win": 0.0, "exp": 0.0, "pf": 0.0, "dd": 0.0, "tot": 0.0, "t": 0.0}
+        return {"n": 0, "win": 0.0, "exp": 0.0, "pf": 0.0, "dd": 0.0, "tot": 0.0, "t": 0.0, "loss": 0.0}
     r = np.array([t[1] for t in trades])
     wins = r[r > 0].sum()
     losses = -r[r < 0].sum()
@@ -234,7 +241,8 @@ def stats(trades):
     dd = (np.maximum.accumulate(eq) - eq).max()
     t = r.mean() / (r.std(ddof=1) / np.sqrt(len(r))) if len(r) > 2 and r.std() > 0 else 0.0
     return {"n": len(r), "win": (r > 0).mean() * 100, "exp": r.mean(),
-            "pf": wins / losses if losses > 0 else float("inf"), "dd": dd, "tot": r.sum(), "t": t}
+            "pf": wins / losses if losses > 0 else float("inf"), "dd": dd, "tot": r.sum(), "t": t,
+            "loss": (r < -0.5).mean() * 100}
 
 
 def run_lab(h1: pd.DataFrame) -> dict:
@@ -250,22 +258,30 @@ def run_lab(h1: pd.DataFrame) -> dict:
             if tp_r is None and sname not in ("RSI2-Trend", "Bollinger-Rev"):
                 continue
             for sess in (False, True):
-                tr = run_trades(D, sigs, tp_r, sess)
-                ins = [t for t in tr if t[0] < split]
-                oos = [t for t in tr if t[0] >= split]
-                rows.append({
-                    "name": f"{sname} · {ename}{' · KZ' if sess else ''}",
-                    "is": stats(ins), "oos": stats(oos),
-                    "per_day": len(tr) / days,
-                })
+                for be in (None, BE_USD):
+                    for sm in (1.0, 2.0):
+                        tr = run_trades(D, sigs, tp_r, sess, be, sm)
+                        ins = [t for t in tr if t[0] < split]
+                        oos = [t for t in tr if t[0] >= split]
+                        rows.append({
+                            "name": f"{sname} · {ename}{' · KZ' if sess else ''}"
+                                    f"{' · BE' if be else ''}{' · Stop×2' if sm > 1 else ''}",
+                            "is": stats(ins), "oos": stats(oos),
+                            "per_day": len(tr) / days,
+                        })
     coin_sigs = sig_coin(D)
     coin = {ename: stats(run_trades(D, coin_sigs, tp_r, True))
             for ename, tp_r in EXITS if tp_r is not None}
+    coin_be = {ename: stats(run_trades(D, coin_sigs, tp_r, True, BE_USD))
+               for ename, tp_r in EXITS if tp_r is not None}
+    coin_hr = {ename: stats(run_trades(D, coin_sigs, tp_r, True, None, 2.0))
+               for ename, tp_r in EXITS if tp_r is not None}
     # Auswahl nur nach In-Sample
     ok = [r for r in rows if r["is"]["n"] >= MIN_IS_TRADES and r["is"]["exp"] > 0]
     best_win = max(ok, key=lambda r: r["is"]["win"], default=None)
     best_exp = max(ok, key=lambda r: r["is"]["exp"], default=None)
     return {"rows": rows, "best_win": best_win, "best_exp": best_exp, "coin": coin,
+            "coin_be": coin_be, "coin_hr": coin_hr,
             "days": days, "is_days": is_days, "oos_days": oos_days,
             "start": D.idx[0], "split": D.idx[split], "end": D.idx[-1]}
 
@@ -273,12 +289,12 @@ def run_lab(h1: pd.DataFrame) -> dict:
 def lab_report(res: dict, fmt_date=lambda t: f"{t:%d.%m.%y}") -> list[str]:
     def line(r):
         i, o = r["is"], r["oos"]
-        verdict = "✅ belastbar" if o["exp"] > 0 and o["t"] >= 2 and i["t"] >= 2 else \
+        verdict = "✅ belastbar" if o["exp"] > 0 and o["t"] >= 2 and i["t"] >= 3 else \
                   ("🟡 positiv, aber evtl. Zufall" if o["exp"] > 0 else "❌ OOS negativ")
         return (f"<b>{r['name']}</b> – {verdict}\n"
                 f"  IS: {i['n']} T · {i['win']:.0f} % · {i['exp']:+.2f} R/T · t {i['t']:.1f}\n"
-                f"  OOS: {o['n']} T · <b>{o['win']:.0f} %</b> · <b>{o['exp']:+.2f} R/T</b> · "
-                f"t {o['t']:.1f} · {r['per_day']:.1f}/Tag")
+                f"  OOS: {o['n']} T · <b>{o['win']:.0f} %</b> (Verlust {o['loss']:.0f} %) · "
+                f"<b>{o['exp']:+.2f} R/T</b> · t {o['t']:.1f} · {r['per_day']:.1f}/Tag")
 
     rows = sorted(res["rows"], key=lambda r: -r["is"]["win"])
     pos = [r for r in rows if r["is"]["n"] >= MIN_IS_TRADES and r["is"]["exp"] > 0]
@@ -287,10 +303,13 @@ def lab_report(res: dict, fmt_date=lambda t: f"{t:%d.%m.%y}") -> list[str]:
         f"Daten: {fmt_date(res['start'])}–{fmt_date(res['end'])}",
         f"Auswahl auf {fmt_date(res['start'])}–{fmt_date(res['split'])} (IS),",
         f"Prüfung auf {fmt_date(res['split'])}–{fmt_date(res['end'])} (OOS, vorher unbekannt)",
-        f"Kosten {COST:.2f} $/Trade abgezogen · T = Trades · t ≥ 2 = kaum Zufall",
+        f"Kosten {COST:.2f} $/Trade abgezogen · T = Trades · ✅ = IS t ≥ 3 und OOS t ≥ 2",
         "",
         "🪙 <b>Münzwurf-Vergleich</b> (zufällige Einstiege, Trefferquote · R/T):",
         " · ".join(f"{k}: {v['win']:.0f} % ({v['exp']:+.2f})" for k, v in res["coin"].items()),
+        "mit BE: " + " · ".join(f"{k}: {v['win']:.0f} %/Verl. {v['loss']:.0f} % ({v['exp']:+.2f})"
+                               for k, v in res["coin_be"].items()),
+        "Stop×2: " + " · ".join(f"{k}: {v['win']:.0f} % ({v['exp']:+.2f})" for k, v in res["coin_hr"].items()),
         "",
     ]
     if res["best_win"]:
