@@ -48,7 +48,7 @@ def download_dukascopy(start: str = START) -> pd.DataFrame:
     os.makedirs(out_dir, exist_ok=True)
     to = pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d")
     cmd = ["npx", "--yes", "dukascopy-node@1.52.0", "-i", "xauusd", "-from", start, "-to", to,
-           "-t", "m1", "-f", "csv", "-dir", out_dir, "-s", "-r", "3", "-bs", "10", "-bp", "300"]
+           "-t", "m1", "-v", "-f", "csv", "-dir", out_dir, "-s", "-r", "3", "-bs", "10", "-bp", "300"]
     chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
     if chrome:
         cmd += ["--chrome-path", chrome]
@@ -73,16 +73,27 @@ def parse_csv(path: str) -> pd.DataFrame:
     out = pd.DataFrame({"Open": df[cols["open"]].to_numpy(), "High": df[cols["high"]].to_numpy(),
                         "Low": df[cols["low"]].to_numpy(), "Close": df[cols["close"]].to_numpy()},
                        index=t.dt.tz_convert(G.NY))
+    if "volume" in cols:
+        out["Volume"] = df[cols["volume"]].to_numpy()
     out = out.dropna()
     return out[out["High"] > 0]
 
 
+AGG = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+
+
+def resample(df: pd.DataFrame, rule: str, **kw) -> pd.DataFrame:
+    agg = {k: v for k, v in AGG.items() if k in df.columns}
+    out = df.resample(rule, **kw).agg(agg)
+    return out.dropna(subset=["Open", "High", "Low", "Close"])
+
+
 def to_h1(m5: pd.DataFrame) -> pd.DataFrame:
-    return m5.resample("1h").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
+    return resample(m5, "1h")
 
 
 def to_m5(m1: pd.DataFrame) -> pd.DataFrame:
-    return m1.resample("5min").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
+    return resample(m1, "5min")
 
 
 # ---------------------------------------------------------------- Kontext-Arrays
