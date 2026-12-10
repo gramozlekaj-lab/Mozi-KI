@@ -608,6 +608,8 @@ def main() -> None:
         imperator_live.run_live()
         return
     imperator_live.run_test()
+    if os.environ.get("LAB") != "1":       # 6-Jahres-Test nur auf Wunsch (dauert 20–30 Min.)
+        return
     # 6-Jahres-Test des Indikators (Dukascopy) als zweite Nachricht
     try:
         import m5_lab

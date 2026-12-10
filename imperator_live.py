@@ -1,7 +1,7 @@
 """
-Mozi KI – Live-Signale mit dem IMPERATOR ⚡★★ (M15 + M30 + H1)
+Mozi KI – Live-Signale mit dem IMPERATOR ⚡★★ (M30 + H1)
 =======================================================
-Datenquelle: Yahoo Finance GC=F (Gold-Future, mit Volumen), M15 = 60 Tage, H1 = 2 Jahre.
+Datenquelle: Yahoo Finance GC=F (Gold-Future, mit Volumen), M30/M15 = 60 Tage, H1 = 2 Jahre.
 Höhere Timeframes (H4, D) werden aus den H1-Kerzen gebaut – wie im Indikator
 immer die letzte ABGESCHLOSSENE Kerze.
 
@@ -25,11 +25,11 @@ import gold_signal_bot as G
 import imperator_lab as I
 import m5_lab as M
 
-TIMEFRAMES = {"M15": ("15m", "60d", 900), "M30": ("30m", "60d", 1800), "H1": ("1h", "730d", 3600)}
-MAX_AGE = {"M15": timedelta(minutes=50), "M30": timedelta(minutes=65), "H1": timedelta(minutes=80)}
+TIMEFRAMES = {"M30": ("30m", "60d", 1800), "H1": ("1h", "730d", 3600)}
+MAX_AGE = {"M30": timedelta(minutes=65), "H1": timedelta(minutes=80)}
 TP_ATR = [0.5, 1.0, 1.5, 2.0, 3.0]
 TRACK_DAYS = 3
-BACKTEST = {"M15": "Win 80 % · Münzwurf 79 %", "M30": "Test läuft", "H1": "Win 85 % · Münzwurf 80 %"}
+BACKTEST = {"M30": "Win 84 % · Münzwurf 80 %", "H1": "Win 85 % · Münzwurf 78 %"}
 
 
 def htf_from_h1(h1: pd.DataFrame):
@@ -50,7 +50,7 @@ def htf_from_h1(h1: pd.DataFrame):
 
 def load(now):
     h1 = G.drop_running(G.download("1h", "730d"), 60, now)
-    m15 = G.drop_running(G.download("15m", "60d"), 15, now)
+    m15 = G.drop_running(G.download("15m", "60d"), 15, now)     # nur für die TP-/SL-Verfolgung
     m30 = G.drop_running(G.download("30m", "60d"), 30, now)
     return {"H1": h1, "M30": m30, "M15": m15}
 
@@ -159,10 +159,10 @@ def run_test():
     sigs = scan(data)
     recent = [s for s in sigs if now - pd.Timestamp(s["time"]) <= timedelta(days=14)]
     lines = [
-        "✅ <b>Mozi KI läuft</b> – IMPERATOR ⚡★★ (M15 + M30 + H1)",
+        "✅ <b>Mozi KI läuft</b> – IMPERATOR ⚡★★ (M30 + H1)",
         f"Gold (GC=F) zuletzt: {G.fmt(sigs[-1]['now']) if sigs else '-'}",
         "Format: Einstieg · TP1–TP5 · SL, danach TP ✅ / SL ❌ als Antwort.",
-        "Prüfung alle 15 Min., Mo–Fr ca. 09–12 und 15–24 Uhr (CH).",
+        "Prüfung alle 15 Min., rund um die Uhr (So-Abend bis Fr-Abend).",
         "",
         f"📋 <b>Signale der letzten 14 Tage</b> ({len(recent)})",
     ]
@@ -178,8 +178,8 @@ def run_test():
         cum = [reach[k:].sum() / n * 100 for k in range(1, len(TP_ATR) + 1)]
         lines += ["", "Erreicht: " + " · ".join(f"TP{k + 1} {v:.0f} %" for k, v in enumerate(cum))]
     else:
-        lines.append("keine – im Backtest ca. 0.8 Signale pro Handelstag")
-    lines += ["", "<i>Backtest 2021–26: TP1-Quote M15 80 % (Münzwurf 79 %), H1 85 % (Münzwurf 80 %). "
-                  "Kein belegter Vorteil – nur Demo.</i>"]
+        lines.append("keine – im Backtest ca. 2 Signale pro Woche")
+    lines += ["", "<i>Backtest 2021–26: TP1-Quote M30 84 % (Münzwurf 80 %), H1 85 % (Münzwurf 78 %). "
+                  "Knapp über dem Zufall, statistisch nicht belegt – nur Demo.</i>"]
     G.send("\n".join(lines))
     print("\n".join(lines))
