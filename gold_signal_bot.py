@@ -66,14 +66,17 @@ def fmt(x: float) -> str:
     return f"{x:,.1f}".replace(",", "'")
 
 
-def send(text: str) -> None:
-    r = requests.post(
-        f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-        data={"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML",
-              "disable_web_page_preview": "true"},
-        timeout=20,
-    )
+def send(text: str, reply_to: int = None):
+    data = {"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": "true"}
+    if reply_to:
+        data["reply_to_message_id"] = reply_to
+        data["allow_sending_without_reply"] = "true"
+    r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage", data=data, timeout=20)
     r.raise_for_status()
+    try:
+        return r.json()["result"]["message_id"]
+    except (ValueError, KeyError):
+        return None
 
 
 def download(interval: str, period: str) -> pd.DataFrame:
@@ -82,7 +85,8 @@ def download(interval: str, period: str) -> pd.DataFrame:
     df = yf.download(SYMBOL, period=period, interval=interval, progress=False, auto_adjust=False)
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
-    df = df[["Open", "High", "Low", "Close"]].dropna()
+    cols = ["Open", "High", "Low", "Close"] + (["Volume"] if "Volume" in df.columns else [])
+    df = df[cols].dropna(subset=["Open", "High", "Low", "Close"])
     df = df[df["High"] > 0]
     if df.index.tz is None:
         df.index = df.index.tz_localize("UTC")
@@ -599,7 +603,27 @@ def run_test() -> None:
 def main() -> None:
     if not TOKEN or not CHAT_ID:
         sys.exit("TELEGRAM_TOKEN und TELEGRAM_CHAT_ID fehlen.")
-    run_test() if MODE == "test" else run_live()
+    import imperator_live
+    if MODE != "test":
+        imperator_live.run_live()
+        return
+    imperator_live.run_test()
+    # 6-Jahres-Test des Indikators (Dukascopy) als zweite Nachricht
+    try:
+        import m5_lab
+        import imperator_lab
+        report = imperator_lab.report(imperator_lab.run_lab(m5_lab.download_dukascopy()))
+    except Exception as exc:
+        report = ["⚠️ <b>Backtest konnte nicht laufen</b>", "",
+                  str(exc).replace("<", "‹").replace(">", "›")[-1500:]]
+    chunk = []
+    for ln in report:
+        if sum(len(x) + 1 for x in chunk) + len(ln) > 3800:
+            send("\n".join(chunk))
+            chunk = []
+        chunk.append(ln)
+    if chunk:
+        send("\n".join(chunk))
 
 
 if __name__ == "__main__":

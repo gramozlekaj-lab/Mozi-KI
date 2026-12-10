@@ -28,7 +28,8 @@ STAR_BUF = 1.0
 MAX_HOLD = 1440 * 3     # max. 3 Tage verfolgen
 NY = "America/New_York"
 
-TFS = {"M1": ("1min", 60), "M5": ("5min", 300), "M15": ("15min", 900), "H1": ("1h", 3600)}
+TFS = {"M1": ("1min", 60), "M5": ("5min", 300), "M15": ("15min", 900), "M30": ("30min", 1800),
+       "H1": ("1h", 3600)}
 
 
 # ---------------------------------------------------------------- Pine-Bausteine
@@ -92,6 +93,13 @@ def htf_frame(m1, tf):
 def signals(m1: pd.DataFrame, tf_name: str):
     rule, sec = TFS[tf_name]
     df = m1 if tf_name == "M1" else M.resample(m1, rule)
+    return signals_core(df, sec, lambda tf: htf_frame(m1, tf))
+
+
+def signals_core(df: pd.DataFrame, sec: int, get_htf):
+    """⚡★★ auf dem Chart df (Kerzen-Startzeiten, NY), höhere Timeframes über get_htf("15"/"60"/"240"/"D").
+    Rückgabe: df, Signale [(i, richtung, entry, zonenkante, atr, zonen_innenkante)], erlaubte Kerzen,
+    ATR, Schlusskurse, Schlusszeiten (UTC)."""
     o, h, l, c = (df[x].to_numpy() for x in ("Open", "High", "Low", "Close"))
     n = len(df)
     v = df["Volume"].to_numpy() if "Volume" in df.columns else None
@@ -131,12 +139,12 @@ def signals(m1: pd.DataFrame, tf_name: str):
 
     htfS = "D" if sec >= 3600 else "240" if sec >= 900 else "60" if sec >= 300 else "15"
     htf2 = {"15": "60", "60": "240", "240": "D", "D": "W"}[htfS]
-    hdf = htf_frame(m1, htfS)
+    hdf = get_htf(htfS)
     hRs = htf_value(df.index, hdf, rsi(hdf["Close"].to_numpy(), 14))
-    h4 = htf_frame(m1, "240")
+    h4 = get_htf("240")
     h4R = htf_value(df.index, h4, rsi(h4["Close"].to_numpy(), 14))
     if sec <= 60:
-        h2 = htf_frame(m1, htf2)
+        h2 = get_htf(htf2)
         trR = htf_value(df.index, h2, rsi(h2["Close"].to_numpy(), 14))
     else:
         trR = h4R
@@ -171,13 +179,15 @@ def signals(m1: pd.DataFrame, tf_name: str):
             if top != fTopS:
                 fTopS = top
                 if s2S[i]:
-                    out.append((i, -1, c[i], max(h[i], h1_[i]) + STAR_BUF * a[i], a[i]))
+                    inner = max(max(o[i], c[i]), max(o[i - 1], c[i - 1])) - 0.10 * a[i]
+                    out.append((i, -1, c[i], max(h[i], h1_[i]) + STAR_BUF * a[i], a[i], inner))
         if fB_base[i]:
             bot = i - llAg[i]
             if bot != fTopB:
                 fTopB = bot
                 if s2B[i]:
-                    out.append((i, 1, c[i], min(l[i], l1_[i]) - STAR_BUF * a[i], a[i]))
+                    inner = min(min(o[i], c[i]), min(o[i - 1], c[i - 1])) + 0.10 * a[i]
+                    out.append((i, 1, c[i], min(l[i], l1_[i]) - STAR_BUF * a[i], a[i], inner))
     # erlaubte Zeiten für den Münzwurf (gleiche Stundenregeln, beide Trendseiten egal)
     allowed = warm & (hrN >= 4) & ~nynews & (a > 0)
     close_time = (df.index + pd.Timedelta(seconds=sec)).tz_convert("UTC").to_numpy()
@@ -239,7 +249,7 @@ def track_user(T, j, e, d, edge):
 
 
 # ---------------------------------------------------------------- Labor
-def run_lab(m1: pd.DataFrame, tfs=("M1", "M5", "M15", "H1")) -> dict:
+def run_lab(m1: pd.DataFrame, tfs=("M15", "M30", "H1")) -> dict:
     T = M1Track(m1)
     res = {}
     rng = np.random.default_rng(7)
@@ -247,7 +257,7 @@ def run_lab(m1: pd.DataFrame, tfs=("M1", "M5", "M15", "H1")) -> dict:
         df, sigs, allowed, a, c, ctime = signals(m1, tf)
         allowed_idx = np.flatnonzero(allowed)
         rows = []
-        for i, d, e, edge, ai in sigs:
+        for i, d, e, edge, ai, _inner in sigs:
             j = T.start(ctime[i])
             if j >= T.n1 or ai <= 0:
                 continue
