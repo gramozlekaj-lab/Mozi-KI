@@ -28,6 +28,7 @@ STAR_BUF = 1.0
 MAX_HOLD = 1440 * 3     # max. 3 Tage verfolgen
 NY = "America/New_York"
 
+LAST_STAGES = {}
 TFS = {"M1": ("1min", 60), "M5": ("5min", 300), "M15": ("15min", 900), "M30": ("30min", 1800),
        "H1": ("1h", 3600)}
 
@@ -96,10 +97,8 @@ def signals(m1: pd.DataFrame, tf_name: str):
     return signals_core(df, sec, lambda tf: htf_frame(m1, tf))
 
 
-def signals_core(df: pd.DataFrame, sec: int, get_htf):
-    """⚡★★ auf dem Chart df (Kerzen-Startzeiten, NY), höhere Timeframes über get_htf("15"/"60"/"240"/"D").
-    Rückgabe: df, Signale [(i, richtung, entry, zonenkante, atr, zonen_innenkante)], erlaubte Kerzen,
-    ATR, Schlusskurse, Schlusszeiten (UTC)."""
+def engine(df: pd.DataFrame, sec: int, get_htf) -> dict:
+    """Alle Bausteine des Indikators auf dem Chart df (Kerzen-Startzeiten, NY)."""
     o, h, l, c = (df[x].to_numpy() for x in ("Open", "High", "Low", "Close"))
     n = len(df)
     v = df["Volume"].to_numpy() if "Volume" in df.columns else None
@@ -160,14 +159,40 @@ def signals_core(df: pd.DataFrame, sec: int, get_htf):
     trend_ok_b = (sec >= 14400) | (trR > 50)
     s2S = s2TS & (o - c >= 0.2 * a) & (hrN >= 4) & trend_ok_s
     s2B = s2TB & (c - o >= 0.2 * a) & (hrN >= 4) & trend_ok_b
+    aS = starS & (a > 0) & (o - c >= 0.2 * a) & (hrN >= 4) & trend_ok_s      # ⚡★ (v19)
+    aB = starB & (a > 0) & (c - o >= 0.2 * a) & (hrN >= 4) & trend_ok_b
 
-    # 10-Kerzen-Top / -Boden auf dieser oder der vorherigen Kerze
     hhAg = _bars_since_extreme(h, 10, np.argmax)
     llAg = _bars_since_extreme(l, 10, np.argmin)
     osc1, upL1, loL1 = np.r_[np.nan, osc[:-1]], np.r_[np.nan, upL[:-1]], np.r_[np.nan, loL[:-1]]
     fS_base = (osc1 >= upL1) & (osc < osc1) & (c < o) & (hhAg <= 1)
     fB_base = (osc1 <= loL1) & (osc > osc1) & (c > o) & (llAg <= 1)
     warm = np.arange(n) >= 300
+    return dict(o=o, h=h, l=l, c=c, a=a, osc=osc, upL=upL, loL=loL, hrN=hrN, nynews=nynews,
+                starS=starS, starB=starB, s2TS=s2TS, s2TB=s2TB, s2S=s2S, s2B=s2B, aS=aS, aB=aB,
+                hhAg=hhAg, llAg=llAg, fS_base=fS_base, fB_base=fB_base, warm=warm)
+
+
+def signals_core(df: pd.DataFrame, sec: int, get_htf):
+    """⚡★★ auf dem Chart df (Kerzen-Startzeiten, NY), höhere Timeframes über get_htf("15"/"60"/"240"/"D").
+    Rückgabe: df, Signale [(i, richtung, entry, zonenkante, atr, zonen_innenkante)], erlaubte Kerzen,
+    ATR, Schlusskurse, Schlusszeiten (UTC)."""
+    E = engine(df, sec, get_htf)
+    o, h, c, a, hrN = E["o"], E["h"], E["c"], E["a"], E["hrN"]
+    l = E["l"]
+    fS_base, fB_base, warm = E["fS_base"], E["fB_base"], E["warm"]
+    starS, starB, s2TS, s2TB, s2S, s2B = (E[k] for k in ("starS", "starB", "s2TS", "s2TB", "s2S", "s2B"))
+    hhAg, llAg, nynews = E["hhAg"], E["llAg"], E["nynews"]
+
+    # Diagnose: wie viele Kerzen erreichen welche Stufe (beide Richtungen zusammen)
+    global LAST_STAGES
+    st1 = (fS_base & starS) | (fB_base & starB)
+    st2 = (fS_base & s2TS) | (fB_base & s2TB)
+    st3 = (fS_base & s2TS & (o - c >= 0.2 * a) & (hrN >= 4)) | (fB_base & s2TB & (c - o >= 0.2 * a) & (hrN >= 4))
+    st4 = (fS_base & s2S) | (fB_base & s2B)
+    LAST_STAGES = {"index": df.index, "warm": warm,
+                   "1_wende": fS_base | fB_base, "2_trend": st1, "3_stark": st2, "4_koerper_zeit": st3,
+                   "5_h4": st4}
 
     out = []
     fTopS = fTopB = -1
